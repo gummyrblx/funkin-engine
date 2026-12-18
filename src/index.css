@@ -1,0 +1,151 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --fnf-font-display: 'Lilita One', 'Bricolage Grotesque', system-ui, sans-serif;
+  --fnf-font-body: 'Plus Jakarta Sans', system-ui, sans-serif;
+  --fnf-font-mono: 'JetBrains Mono', monospace;
+}
+
+body {
+  font-family: var(--fnf-font-body);
+  background-color: #0B0B12;
+  color: #F8FAFC;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.font-display {
+  font-family: var(--fnf-font-display);
+  letter-spacing: 0.02em;
+}
+
+.font-mono-tabular {
+  font-family: var(--fnf-font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.fnf-stroke {
+  text-shadow:
+    -3px -3px 0 #000,
+     0px -3px 0 #000,
+     3px -3px 0 #000,
+    -3px  0px 0 #000,
+     3px  0px 0 #000,
+    -3px  3px 0 #000,
+     0px  3px 0 #000,
+     3px  3px 0 #000,
+     4px  5px 0 #000;
+}
+
+.fnf-stroke-lg {
+  text-shadow:
+    -4px -4px 0 #000,
+     0px -4px 0 #000,
+     4px -4px 0 #000,
+    -4px  0px 0 #000,
+     4px  0px 0 #000,
+    -4px  4px 0 #000,
+     0px  4px 0 #000,
+     4px  4px 0 #000,
+     6px  7px 0 #000;
+}
+
+.fnf-stroke-sm {
+  text-shadow:
+    -2px -2px 0 #000,
+     2px -2px 0 #000,
+    -2px  2px 0 #000,
+     2px  2px 0 #000,
+     2px  3px 0 #000;
+}
+
+.fnf-comic-box {
+  border: 3px solid #000000;
+  box-shadow: 5px 5px 0 #000000;
+}
+
+@keyframes fnf-checker-scroll {
+  0% { transform: translate3d(0, 0, 0); }
+  100% { transform: translate3d(64px, 64px, 0); }
+}
+
+@keyframes fnf-title-bob {
+  0%, 100% { transform: rotate(-2deg) scale(1); }
+  50% { transform: rotate(2deg) scale(1.03); }
+}
+
+.fnf-checkerboard {
+  top: -64px !important;
+  right: -64px !important;
+  bottom: -64px !important;
+  left: -64px !important;
+  background-image:
+    linear-gradient(45deg, rgba(255, 255, 255, 0.045) 25%, transparent 25%),
+    linear-gradient(-45deg, rgba(255, 255, 255, 0.045) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, rgba(255, 255, 255, 0.045) 75%),
+    linear-gradient(-45deg, transparent 75%, rgba(255, 255, 255, 0.045) 75%);
+  background-size: 32px 32px;
+  background-position: 0 0, 0 16px, 16px -16px, -16px 0;
+  will-change: transform;
+}
+
+.fnf-checkerboard-gold {
+  top: -64px !important;
+  right: -64px !important;
+  bottom: -64px !important;
+  left: -64px !important;
+  background-image:
+    linear-gradient(45deg, rgba(0, 0, 0, 0.065) 25%, transparent 25%),
+    linear-gradient(-45deg, rgba(0, 0, 0, 0.065) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, rgba(0, 0, 0, 0.065) 75%),
+    linear-gradient(-45deg, transparent 75%, rgba(0, 0, 0, 0.065) 75%);
+  background-size: 32px 32px;
+  background-position: 0 0, 0 16px, 16px -16px, -16px 0;
+  will-change: transform;
+}
+
+/* Optional Mac/Low-End UI Optimization Mode (toggled in Options -> Optimization) */
+html.fnf-ui-optimized .fnf-checkerboard,
+html.fnf-ui-optimized .fnf-checkerboard-gold {
+  display: none !important;
+  animation: none !important;
+}
+
+html.fnf-ui-optimized .fnf-stroke {
+  -webkit-text-stroke: 4px #000000;
+  paint-order: stroke fill;
+  text-shadow: 0 3px 0 #000000;
+}
+
+html.fnf-ui-optimized .fnf-stroke-lg {
+  -webkit-text-stroke: 6px #000000;
+  paint-order: stroke fill;
+  text-shadow: 0 5px 0 #000000;
+}
+
+html.fnf-ui-optimized .fnf-stroke-sm {
+  -webkit-text-stroke: 2.5px #000000;
+  paint-order: stroke fill;
+  text-shadow: 0 2px 0 #000000;
+}
+
+html.fnf-ui-optimized .animate-bounce {
+  animation: none !important;
+}
+
+/* Custom sleek scrollbars for Studio */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: rgba(15, 23, 42, 0.6);
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.25);
+  border-radius: 4px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.45);
+}

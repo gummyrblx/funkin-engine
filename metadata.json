@@ -1,0 +1,8 @@
+{
+  "name": "Funkin' Studio Engine",
+  "description": "Playable HTML5 FNF rhythm game engine with Universal Mod Compatibility (Psych, Codename, V-Slice) and Built-in Modding Studio.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
