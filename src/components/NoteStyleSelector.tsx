@@ -109,7 +109,7 @@ export const NoteStyleSelector: React.FC<NoteStyleSelectorProps> = ({
 }) => {
   const normalStyles = filterNormalNoteStyles(styles);
 
-  if (normalStyles.length <= 1) return null;
+  if (normalStyles.length === 0) return null;
 
   const resolvedSelectedId =
     (selectedStyleId && normalStyles.some((s) => s.id === selectedStyleId)) ||

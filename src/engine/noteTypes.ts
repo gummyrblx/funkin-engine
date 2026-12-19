@@ -343,7 +343,9 @@ export function resolveNoteTypeConfig(
 ): CustomNoteTypeConfig {
   const raw = (note.noteType || '').trim();
   if (raw) {
-    const direct = noteTypeMap.get(raw) || noteTypeMap.get(raw.toLowerCase());
+    const lower = raw.toLowerCase();
+    const compact = lower.replace(/[\s_-]+/g, '');
+    const direct = noteTypeMap.get(raw) || noteTypeMap.get(lower) || (compact ? noteTypeMap.get(compact) : undefined);
     if (direct) return direct;
   }
   const instakillFallback = noteTypeMap.get('instakill') || BUILTIN_NOTE_TYPES.find((b) => b.id === 'instakill')!;

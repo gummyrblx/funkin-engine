@@ -804,6 +804,120 @@ export const OptionsScreen: React.FC<OptionsScreenProps> = ({
                   })}
                 </div>
               )}
+
+              {/* Psych Engine Mobile Hitboxes Controls */}
+              <div className="pt-3 border-t border-white/10 space-y-2.5">
+                <div
+                  onMouseEnter={() =>
+                    setDescription(
+                      'Psych Engine vertical full-screen touch hitboxes for mobile & tablet play (Auto, Always On, or Off).'
+                    )
+                  }
+                  className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5 rounded-xl bg-black/45 border-2 border-black"
+                >
+                  <div>
+                    <div className="font-display text-xl font-extrabold uppercase text-cyan-300 fnf-stroke-sm italic">
+                      MOBILE HITBOXES
+                    </div>
+                    <div className="text-xs text-slate-400">
+                      Full-screen Psych Engine touch columns
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5 bg-slate-950 p-1 rounded-xl border border-white/10">
+                    {(
+                      [
+                        { id: 'auto', label: 'AUTO' },
+                        { id: 'on', label: 'ALWAYS ON' },
+                        { id: 'off', label: 'OFF' },
+                      ] as const
+                    ).map((opt) => {
+                      const active = (prefs.mobileHitboxes || 'auto') === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => {
+                            audioEngine.playUIConfirm();
+                            onUpdatePrefs({ mobileHitboxes: opt.id });
+                          }}
+                          className={`px-3 py-1.5 rounded-lg font-display text-xs font-extrabold whitespace-nowrap ${
+                            active
+                              ? 'bg-cyan-400 text-slate-950'
+                              : 'text-slate-300 hover:text-white hover:bg-white/10'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div
+                  onMouseEnter={() =>
+                    setDescription(
+                      'Choose Psych Engine full-screen vertical columns or FNF Mobile Port split arrow buttons.'
+                    )
+                  }
+                  className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5 rounded-xl bg-black/45 border-2 border-black"
+                >
+                  <div>
+                    <div className="font-display text-xl font-extrabold uppercase text-pink-300 fnf-stroke-sm italic">
+                      HITBOX STYLE
+                    </div>
+                    <div className="text-xs text-slate-400">
+                      Psych full-screen lanes or FNF Mobile Port arrow pads
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5 bg-slate-950 p-1 rounded-xl border border-white/10">
+                    {(
+                      [
+                        { id: 'psych', label: 'PSYCH' },
+                        { id: 'fnf_mobile', label: 'FNF MOBILE PORT' },
+                      ] as const
+                    ).map((opt) => {
+                      const active = (prefs.mobileHitboxStyle || 'psych') === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => {
+                            audioEngine.playUIConfirm();
+                            onUpdatePrefs({ mobileHitboxStyle: opt.id });
+                          }}
+                          className={`px-3 py-1.5 rounded-lg font-display text-xs font-extrabold whitespace-nowrap ${
+                            active
+                              ? 'bg-pink-500 text-white'
+                              : 'text-slate-300 hover:text-white hover:bg-white/10'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div
+                  onMouseEnter={() =>
+                    setDescription('Adjust how bright the mobile hitboxes flash when touched.')
+                  }
+                  className="flex items-center justify-between gap-4 px-5 py-3.5 rounded-xl bg-black/45 border-2 border-black"
+                >
+                  <span className="font-display text-xl font-extrabold uppercase text-white fnf-stroke-sm italic">
+                    HITBOX OPACITY ({Math.round((prefs.hitboxAlpha ?? 0.55) * 100)}%)
+                  </span>
+                  <input
+                    type="range"
+                    min={0.2}
+                    max={0.9}
+                    step={0.05}
+                    value={prefs.hitboxAlpha ?? 0.55}
+                    onChange={(e) => onUpdatePrefs({ hitboxAlpha: parseFloat(e.target.value) })}
+                    className="w-40 accent-cyan-400 cursor-pointer"
+                  />
+                </div>
+              </div>
             </div>
           )}
 
@@ -1174,30 +1288,43 @@ export const OptionsScreen: React.FC<OptionsScreenProps> = ({
               {/* Custom Font Loader */}
               <div
                 onMouseEnter={() =>
-                  setDescription('Load PhantomMuff or any local .ttf / .otf font file to restyle headings live.')
+                  setDescription('Load PhantomMuff or any local .ttf / .otf font. It stays saved until you change or reset it.')
                 }
                 className="px-6 py-4 rounded-xl bg-black/35 border-2 border-black flex items-center justify-between gap-4"
               >
-                <div>
+                <div className="min-w-0">
                   <div className="font-display text-xl font-extrabold text-white fnf-stroke italic">
                     CUSTOM UI FONT (.TTF / .OTF)
                   </div>
-                  <div className="text-xs text-slate-300">
+                  <div className="text-xs text-slate-300 truncate">
                     Active: {prefs.customFontName || 'Default (Bricolage Grotesque)'}
+                    {prefs.customFontName ? ' · Saved permanently' : ''}
                   </div>
                 </div>
-                <label className="px-4 py-2 rounded-lg bg-pink-500 hover:bg-pink-400 border-2 border-black text-sm font-display font-extrabold text-white cursor-pointer shadow-[0_3px_0_#000]">
-                  LOAD FONT
-                  <input
-                    type="file"
-                    accept=".ttf,.otf"
-                    className="hidden"
-                    onChange={(e) => {
-                      const f = e.target.files?.[0];
-                      if (f) onLoadFontFile(f);
-                    }}
-                  />
-                </label>
+                <div className="flex items-center gap-2 shrink-0">
+                  {prefs.customFontName && (
+                    <button
+                      type="button"
+                      onClick={() => onUpdatePrefs({ customFontName: null })}
+                      className="px-3 py-2 rounded-lg bg-white/10 hover:bg-rose-500/30 border-2 border-black text-xs font-display font-extrabold text-slate-200 hover:text-rose-200 shadow-[0_3px_0_#000]"
+                    >
+                      RESET
+                    </button>
+                  )}
+                  <label className="px-4 py-2 rounded-lg bg-pink-500 hover:bg-pink-400 border-2 border-black text-sm font-display font-extrabold text-white cursor-pointer shadow-[0_3px_0_#000] whitespace-nowrap">
+                    {prefs.customFontName ? 'CHANGE FONT' : 'LOAD FONT'}
+                    <input
+                      type="file"
+                      accept=".ttf,.otf"
+                      className="hidden"
+                      onChange={(e) => {
+                        const f = e.target.files?.[0];
+                        if (f) onLoadFontFile(f);
+                        e.target.value = '';
+                      }}
+                    />
+                  </label>
+                </div>
               </div>
             </div>
           )}

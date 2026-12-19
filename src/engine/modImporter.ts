@@ -11,11 +11,22 @@ import {
   parseUniversalChart,
   WARNING_NOTE_KEYWORD_RE,
 } from './parsers';
-import { matchCharacterAnimations, matchNoteSheetFrames, parseSparrowXml } from './sparrow';
+import { extractDominantColorFromIcon } from './renderer';
+import {
+  isLikelyEventGraphicSheet,
+  isSparrowSplashSheet,
+  matchCharacterAnimations,
+  matchIconSparrowAnimations,
+  matchNoteSheetFrames,
+  matchNoteSplashSheet,
+  parseSparrowXml,
+} from './sparrow';
 import {
   CharacterConfig,
   ChartEvent,
+  CustomHealthBarConfig,
   CustomNoteSheet,
+  CustomNoteSplashSheet,
   CustomNoteTypeConfig,
   Difficulty,
   EngineFormat,
@@ -365,16 +376,123 @@ export async function importModPackage(
     return { imgUrl, frames };
   };
 
-  const resolveIconUrl = (iconHint: string): string | undefined => {
-    const clean = iconHint.toLowerCase().replace(/^icon-/, '');
-    return (
-      imageByBaseName.get(`icon-${clean}`) ||
-      imageByBaseName.get(clean) ||
-      Array.from(imageByPath.entries()).find(
-        ([p]) => p.includes('/icons/') && p.includes(clean)
-      )?.[1]
+  const resolveIconAsset = async (
+    iconHint: string
+  ): Promise<{ url?: string; path?: string; sparrowAnims?: CharacterConfig['iconSparrowAnims'] }> => {
+    if (!iconHint) return {};
+    const rawNorm = iconHint
+      .toLowerCase()
+      .trim()
+      .replace(/^shared:/, '')
+      .replace(/\.(png|jpg|jpeg|webp)$/i, '');
+    const fileBase = stripExt(rawNorm.split('/').pop() || rawNorm);
+    const clean = fileBase.replace(/^icon[-_]/, '');
+    if (!clean) return {};
+
+    const altSep = clean.includes('-') ? clean.replace(/-/g, '_') : clean.replace(/_/g, '-');
+    const strippedSuffix = clean.replace(/[-_](playable|player|opp|opponent|flip|flipped|alt\d*)$/i, '');
+    const iconCandidates = Array.from(imageByPath.entries()).filter(
+      ([p]) =>
+        p.includes('/icons/') ||
+        p.includes('/healthicons/') ||
+        p.includes('/healthicon/') ||
+        /\/icon[-_][^/]+\.(png|jpg|jpeg|webp)$/i.test(p) ||
+        /^icon[-_][^/]+\.(png|jpg|jpeg|webp)$/i.test(p)
     );
+
+    const findMatch = (): { url: string; path: string } | undefined => {
+      // 1. Exact relative path hint (e.g. "icons/icon-dad" or "icons/bf")
+      for (const [p, url] of imageByPath.entries()) {
+        const pNoExt = p.replace(/\.(png|jpg|jpeg|webp)$/i, '');
+        if (
+          pNoExt === rawNorm ||
+          pNoExt.endsWith(`/${rawNorm}`) ||
+          pNoExt.endsWith(`/icons/${clean}`) ||
+          pNoExt.endsWith(`/icons/icon-${clean}`)
+        ) {
+          return { url, path: p };
+        }
+      }
+
+      // 2. Standard "icon-<id>" / "icon_<id>" filename anywhere
+      const exactIconNames = [
+        `icon-${clean}`,
+        `icon_${clean}`,
+        `icon-${altSep}`,
+        `icon_${altSep}`,
+      ];
+      for (const name of exactIconNames) {
+        const hit = iconCandidates.find(([p]) => stripExt(p.split('/').pop() || p) === name);
+        if (hit) return { url: hit[1], path: hit[0] };
+        const fallbackUrl = imageByBaseName.get(name);
+        if (fallbackUrl) {
+          const matchedPath = Array.from(imageByPath.entries()).find(([, u]) => u === fallbackUrl)?.[0] || '';
+          return { url: fallbackUrl, path: matchedPath };
+        }
+      }
+
+      // 3. Exact stripped name ONLY inside icon folders (never match characters/dad.png!)
+      for (const key of [clean, altSep, `${clean}-icon`, `${clean}_icon`]) {
+        const hit = iconCandidates.find(([p]) => {
+          const b = stripExt(p.split('/').pop() || p);
+          return b === key || p.endsWith(`/icons/${key}/icon.png`) || p.endsWith(`/icons/${key}/icon.webp`);
+        });
+        if (hit) return { url: hit[1], path: hit[0] };
+      }
+
+      // 4. Character folder icon.png / healthicon.png
+      for (const [p, url] of imageByPath.entries()) {
+        if (
+          p.includes(`/characters/${clean}/icon.`) ||
+          p.includes(`/characters/${clean}/healthicon.`)
+        ) {
+          return { url, path: p };
+        }
+      }
+
+      // 5. Suffix fallback inside icon assets (e.g. dad-playable -> icon-dad)
+      if (strippedSuffix && strippedSuffix !== clean) {
+        for (const name of [`icon-${strippedSuffix}`, `icon_${strippedSuffix}`, strippedSuffix]) {
+          const hit = iconCandidates.find(([p]) => stripExt(p.split('/').pop() || p) === name);
+          if (hit) return { url: hit[1], path: hit[0] };
+        }
+      }
+
+      // 6. Loose containment strictly inside /icons/ folder (min length 2)
+      if (clean.length >= 2) {
+        const hit = iconCandidates.find(([p]) => {
+          const b = stripExt(p.split('/').pop() || p);
+          return b.includes(clean) || b.includes(altSep);
+        });
+        if (hit) return { url: hit[1], path: hit[0] };
+      }
+      return undefined;
+    };
+
+    const matched = findMatch();
+    if (!matched) return {};
+
+    // Check for Sparrow XML animated icon sheet alongside the icon PNG
+    let xmlFile: File | undefined;
+    if (matched.path) {
+      const xmlPath = matched.path.replace(/\.(png|jpg|jpeg|webp)$/i, '.xml');
+      xmlFile = xmlFileByPath.get(xmlPath);
+    }
+    if (!xmlFile) {
+      const matchedBase = stripExt((matched.path || `icon-${clean}`).split('/').pop() || '');
+      xmlFile = xmlFileByBaseName.get(matchedBase);
+    }
+    let sparrowAnims: CharacterConfig['iconSparrowAnims'] | undefined;
+    if (xmlFile) {
+      const iconFrames = await getSparrowFrames(xmlFile);
+      sparrowAnims = matchIconSparrowAnimations(iconFrames) || undefined;
+    }
+
+    return { url: matched.url, path: matched.path, sparrowAnims };
   };
+
+  const resolveIconUrl = async (iconHint: string): Promise<string | undefined> =>
+    (await resolveIconAsset(iconHint)).url;
 
   interface RawStageLayerSpec {
     id: string;
@@ -736,8 +854,10 @@ export async function importModPackage(
       setupAndHitText.match(/hitHealth['"\s,)=]+(-?\d+(?:\.\d+)?)/i);
     const parsedHp = hpMatch?.[1] ? Number(hpMatch[1]) : undefined;
 
+    const compactName = cleanName.replace(/[\s_-]+/g, '');
     if (looksInstakill) {
       instakillNoteTypes.add(cleanName);
+      if (compactName) instakillNoteTypes.add(compactName);
       if (texBase) instakillTextureHints.add(texBase);
       customNoteTypeDrafts.set(cleanName, {
         rawName: typeName.trim(),
@@ -747,6 +867,7 @@ export async function importModPackage(
       });
     } else if (looksHurt) {
       hurtNoteTypes.add(cleanName);
+      if (compactName) hurtNoteTypes.add(compactName);
       if (texBase) hurtTextureHints.add(texBase);
       customNoteTypeDrafts.set(cleanName, {
         rawName: typeName.trim(),
@@ -792,14 +913,22 @@ export async function importModPackage(
     }
   }
 
-  // 2b. Discover normal Note Styles vs Hurt/Damage/Instakill Note Sheets lazily
+  // 2b. Discover normal Note Styles, Note Splashes & Hurt/Damage/Instakill Note Sheets lazily
   const noteSheetsByKey = new Map<string, ModNoteStyleOption>();
   const hurtSheetsByKey = new Map<string, CustomNoteSheet>();
+  const splashSheetsByKey = new Map<string, CustomNoteSplashSheet>();
   const discoveredNoteStyles: ModNoteStyleOption[] = [];
   const usedStyleNames = new Map<string, number>();
   let defaultModNoteStyle: ModNoteStyleOption | null = null;
   let defaultHurtNoteSheet: CustomNoteSheet | null = null;
   let defaultInstakillNoteSheet: CustomNoteSheet | null = null;
+  let defaultNoteSplashSheet: CustomNoteSplashSheet | null = null;
+  let defaultPunchEventArtUrl: string | undefined;
+  let defaultPunchEventFrame: import('./types').SparrowFrame | null = null;
+  let defaultHealthBarUrl: string | undefined;
+  let defaultHealthBarOverlayUrl: string | undefined;
+  let pixelHealthBarUrl: string | undefined;
+  const healthBarUrlBySlug = new Map<string, { main?: string; overlay?: string }>();
 
   const genericFolders = new Set([
     'images',
@@ -816,15 +945,142 @@ export async function importModPackage(
   ]);
   const genericBases = new Set(['note_assets', 'noteassets', 'notes', 'default']);
 
+  const registerSplashSheet = (
+    fileBase: string,
+    imgPath: string,
+    imgUrl: string,
+    frames: SparrowFrame[]
+  ) => {
+    const splashSheet = matchNoteSplashSheet(frames, imgUrl);
+    if (!splashSheet) return;
+    splashSheetsByKey.set(fileBase, splashSheet);
+    const compactSplashKey = fileBase.replace(/[\s_-]+/g, '');
+    if (compactSplashKey) splashSheetsByKey.set(compactSplashKey, splashSheet);
+    const parentPart = imgPath.split('/').slice(-2, -1)[0]?.toLowerCase() || '';
+    if (parentPart && !genericFolders.has(parentPart) && !parentPart.includes('splash')) {
+      splashSheetsByKey.set(`${parentPart}/${fileBase}`, splashSheet);
+    }
+    const isPrioritySplash =
+      fileBase === 'notesplashes' ||
+      fileBase === 'note_splashes' ||
+      fileBase === 'note_splash' ||
+      fileBase === 'notesplash';
+    if (!defaultNoteSplashSheet || isPrioritySplash) {
+      defaultNoteSplashSheet = splashSheet;
+    }
+  };
+
   for (const [imgPath, imgUrl] of imageByPath.entries()) {
     const fileBase = stripExt(imgPath.split('/').pop() || '').toLowerCase();
+    const lowerPath = imgPath.toLowerCase();
+
     if (
-      fileBase.includes('splash') ||
       fileBase.includes('strum') ||
       fileBase.includes('cover') ||
-      fileBase.includes('holdcover')
+      fileBase.includes('holdcover') ||
+      lowerPath.includes('holdcover')
     ) {
       continue;
+    }
+
+    // Detect custom Health Bars (healthBar.png, healthBar-pixel.png, healthBarBG.png, healthBarOverlay.png, /healthbars/*)
+    const isHealthBarImg =
+      /health[-_]?bar/.test(fileBase) ||
+      lowerPath.includes('/healthbars/') ||
+      lowerPath.includes('/healthbar/');
+    if (isHealthBarImg) {
+      const isPixelBar =
+        fileBase.includes('pixel') || lowerPath.includes('pixelui') || lowerPath.includes('/pixel/');
+      const isOverlayBar = fileBase.includes('overlay') || fileBase.includes('frame');
+      const parts = lowerPath.split('/').filter(Boolean);
+      const dataOrSongsIdx = parts.findIndex((seg) => seg === 'songs' || seg === 'data');
+      const songFolderCandidate =
+        dataOrSongsIdx >= 0 && parts[dataOrSongsIdx + 1] ? parts[dataOrSongsIdx + 1] : '';
+
+      if (songFolderCandidate && !['images', 'ui', 'hud', 'shared'].includes(songFolderCandidate)) {
+        const entry = healthBarUrlBySlug.get(songFolderCandidate) || {};
+        if (isOverlayBar) entry.overlay = imgUrl;
+        else entry.main = imgUrl;
+        healthBarUrlBySlug.set(songFolderCandidate, entry);
+      } else if (isPixelBar && !isOverlayBar) {
+        if (!pixelHealthBarUrl || fileBase === 'healthbar-pixel' || fileBase === 'healthbarpixel') {
+          pixelHealthBarUrl = imgUrl;
+        }
+      } else if (isOverlayBar) {
+        if (
+          !defaultHealthBarOverlayUrl ||
+          fileBase === 'healthbaroverlay' ||
+          fileBase === 'healthbar_overlay'
+        ) {
+          defaultHealthBarOverlayUrl = imgUrl;
+        }
+      } else {
+        const isExactMain =
+          fileBase === 'healthbar' ||
+          fileBase === 'health_bar' ||
+          fileBase === 'healthbarbg' ||
+          fileBase === 'health_bar_bg';
+        if (!defaultHealthBarUrl || isExactMain) {
+          defaultHealthBarUrl = imgUrl;
+        }
+      }
+      continue;
+    }
+
+    // Detect Note Splash sheets by filename OR folder path (e.g. noteSplashes.png, /splashes/default.png, bloodSplash.png)
+    const isSplashPathOrName =
+      fileBase.includes('splash') ||
+      fileBase.includes('hitfx') ||
+      lowerPath.includes('/splashes/') ||
+      lowerPath.includes('/notesplashes/') ||
+      lowerPath.includes('/note_splashes/') ||
+      lowerPath.includes('/splash/');
+
+    if (isSplashPathOrName) {
+      const xmlPath = imgPath.replace(/\.(png|jpg|jpeg|webp)$/i, '.xml');
+      const xmlFile = xmlFileByPath.get(xmlPath) || xmlFileByBaseName.get(fileBase);
+      if (xmlFile) {
+        const frames = await getSparrowFrames(xmlFile);
+        registerSplashSheet(fileBase, imgPath, imgUrl, frames);
+      }
+      continue;
+    }
+
+    // Detect Punch / Space-to-Dodge event artwork (never register event graphics in Note Creator!)
+    const isInEventsFolder =
+      lowerPath.includes('/custom_events/') ||
+      lowerPath.includes('/events/') ||
+      lowerPath.startsWith('custom_events/') ||
+      lowerPath.startsWith('events/');
+    const isPunchEventArtName =
+      /(?:^|[-_\s/])(punch|dodge|spacebar|space[-_\s]?bar|boxing[-_\s]?glove|punch[-_\s]?warning|warn[-_\s]?punch|alert[-_\s]?punch)(?:$|[-_\s\d/])/i.test(
+        fileBase
+      ) && !/\b(note|notes|notetype|note_assets|noteassets)\b/i.test(fileBase);
+
+    if (isInEventsFolder || isPunchEventArtName) {
+      if (isPunchEventArtName || (isInEventsFolder && /punch|dodge|space|warn|alert|glove/i.test(fileBase))) {
+        const xmlPath = imgPath.replace(/\.(png|jpg|jpeg|webp)$/i, '.xml');
+        const xmlFile = xmlFileByPath.get(xmlPath) || xmlFileByBaseName.get(fileBase);
+        if (xmlFile) {
+          const evFrames = await getSparrowFrames(xmlFile);
+          // Only bypass note-sheet registration if it is NOT a real 4-lane note sheet
+          const candidateNoteSheet = matchNoteSheetFrames(evFrames, imgUrl);
+          if (!candidateNoteSheet || isLikelyEventGraphicSheet(candidateNoteSheet, fileBase)) {
+            if (!defaultPunchEventArtUrl || /punch|dodge|space/i.test(fileBase)) {
+              defaultPunchEventArtUrl = imgUrl;
+              defaultPunchEventFrame = evFrames[0] || null;
+            }
+            continue;
+          }
+        } else {
+          if (!defaultPunchEventArtUrl || /punch|dodge|space/i.test(fileBase)) {
+            defaultPunchEventArtUrl = imgUrl;
+            defaultPunchEventFrame = null;
+          }
+          continue;
+        }
+      }
+      if (isInEventsFolder) continue;
     }
 
     const isExplicitNormalSkinName =
@@ -834,6 +1090,8 @@ export async function importModPackage(
       fileBase === 'default' ||
       fileBase === 'normal' ||
       fileBase === 'pixel' ||
+      fileBase.includes('note_assets') ||
+      fileBase.includes('noteassets') ||
       fileBase.includes('noteskin') ||
       fileBase.includes('notestyle');
 
@@ -872,8 +1130,23 @@ export async function importModPackage(
     if (!xmlFile) continue;
 
     const frames = await getSparrowFrames(xmlFile);
+    // Content-based splash detection: if the Sparrow XML contains splash frames without arrow/receptor/hold frames,
+    // classify it as a Note Splash Sheet regardless of filename/folder and never register it as a Note Skin!
+    if (isSparrowSplashSheet(frames)) {
+      registerSplashSheet(fileBase, imgPath, imgUrl, frames);
+      continue;
+    }
+
     const sheet = matchNoteSheetFrames(frames, imgUrl);
     if (!sheet) continue;
+
+    if (isLikelyEventGraphicSheet(sheet, fileBase)) {
+      if (!defaultPunchEventArtUrl) {
+        defaultPunchEventArtUrl = imgUrl;
+        defaultPunchEventFrame = sheet.notes.find(Boolean) || frames[0] || null;
+      }
+      continue;
+    }
 
     if (isNonDefaultMechanicSheet) {
       hurtSheetsByKey.set(fileBase, sheet);
@@ -1000,11 +1273,21 @@ export async function importModPackage(
     const { imgUrl, frames } = await resolveImageAndXml(assetHint);
     const { sparrowAnims, poseOffsets, extraAnimNames, hasDanceLeftRight } =
       matchCharacterAnimations(frames, json);
-    const hpColor = rgbArrayToHex(json.healthbar_colors) || baseTemplate.healthIconColor;
-    const iconName = String(
-      (json.healthIcon as Record<string, unknown> | undefined)?.id || json.healthicon || charId
-    );
-    const iconUrl = resolveIconUrl(iconName) || resolveIconUrl(charId);
+    const explicitHpColor = rgbArrayToHex(json.healthbar_colors);
+    const vsliceHealthIcon =
+      json.healthIcon && typeof json.healthIcon === 'object'
+        ? (json.healthIcon as Record<string, unknown>)
+        : undefined;
+    const iconName = String(vsliceHealthIcon?.id || json.healthicon || charId);
+    let iconAsset = await resolveIconAsset(iconName);
+    if (!iconAsset.url && iconName.toLowerCase() !== charId.toLowerCase()) {
+      iconAsset = await resolveIconAsset(charId);
+    }
+    const sampledColor =
+      !explicitHpColor && iconAsset.url
+        ? await extractDominantColorFromIcon(iconAsset.url, iconAsset.sparrowAnims)
+        : null;
+    const hpColor = explicitHpColor || sampledColor || baseTemplate.healthIconColor;
 
     const mergedAnims: Record<string, { offsetX: number; offsetY: number; fps: number; loop: boolean }> = {
       ...baseTemplate.animations,
@@ -1028,6 +1311,23 @@ export async function importModPackage(
       Array.isArray(json.position) && json.position.length >= 2
         ? ([Number(json.position[0]) || 0, Number(json.position[1]) || 0] as [number, number])
         : undefined;
+    const iconScaleVal =
+      typeof vsliceHealthIcon?.scale === 'number' ? Number(vsliceHealthIcon.scale) : undefined;
+    const iconFlipXVal =
+      typeof vsliceHealthIcon?.flipX === 'boolean' ? vsliceHealthIcon.flipX : undefined;
+    const iconPixelVal =
+      typeof vsliceHealthIcon?.isPixel === 'boolean'
+        ? vsliceHealthIcon.isPixel
+        : json.no_antialiasing === true && /pixel/i.test(`${charId} ${iconName}`)
+        ? true
+        : undefined;
+    const iconOffsetsVal =
+      Array.isArray(vsliceHealthIcon?.offsets) && vsliceHealthIcon.offsets.length >= 2
+        ? ([Number(vsliceHealthIcon.offsets[0]) || 0, Number(vsliceHealthIcon.offsets[1]) || 0] as [
+            number,
+            number,
+          ])
+        : undefined;
 
     return {
       ...baseTemplate,
@@ -1046,7 +1346,12 @@ export async function importModPackage(
       sparrowAnims: Object.keys(sparrowAnims).length > 0 ? sparrowAnims : undefined,
       extraAnimNames: extraAnimNames.length > 0 ? extraAnimNames : undefined,
       hasDanceLeftRight: hasDanceLeftRight || undefined,
-      iconUrl,
+      iconUrl: iconAsset.url,
+      iconScale: iconScaleVal,
+      iconOffsets: iconOffsetsVal,
+      iconFlipX: iconFlipXVal,
+      iconPixel: iconPixelVal,
+      iconSparrowAnims: iconAsset.sparrowAnims,
       animations: mergedAnims,
     };
   };
@@ -1531,6 +1836,14 @@ export async function importModPackage(
                 mergedAnims[p] = { ...baseFallback, ...po };
               }
             });
+            const xmlColor = charEl.getAttribute('color');
+            const xmlIconHint = charEl.getAttribute('icon') || charId;
+            const iconAsset = await resolveIconAsset(xmlIconHint);
+            const sampledXmlColor =
+              !xmlColor && iconAsset.url
+                ? await extractDominantColorFromIcon(iconAsset.url, iconAsset.sparrowAnims)
+                : null;
+            const resolvedXmlColor = xmlColor || sampledXmlColor || '#A855F7';
             const posX = attrNum(charEl, 'x', 0);
             const posY = attrNum(charEl, 'y', 0);
             const xmlIsPlayer = charEl.getAttribute('isPlayer') === 'true';
@@ -1542,15 +1855,17 @@ export async function importModPackage(
               isPsychFormat: xmlIsPlayer,
               positionOffset: posX !== 0 || posY !== 0 ? [posX, posY] : undefined,
               scale: attrNum(charEl, 'scale', 1),
-              healthIconColor: charEl.getAttribute('color') || '#A855F7',
-              primaryColor: charEl.getAttribute('color') || '#A855F7',
+              healthIconColor: resolvedXmlColor,
+              primaryColor: resolvedXmlColor,
               style: imgUrl ? 'custom' : 'dad',
               imageUrl: imgUrl,
               sparrowUrl: frames.length > 0 ? imgUrl : undefined,
               sparrowAnims: Object.keys(sparrowAnims).length > 0 ? sparrowAnims : undefined,
               extraAnimNames: extraAnimNames.length > 0 ? extraAnimNames : undefined,
               hasDanceLeftRight: hasDanceLeftRight || undefined,
-              iconUrl: resolveIconUrl(charEl.getAttribute('icon') || charId),
+              iconUrl: iconAsset.url,
+              iconPixel: charEl.getAttribute('antialiasing') === 'false' && /pixel/i.test(`${charId} ${xmlIconHint}`) ? true : undefined,
+              iconSparrowAnims: iconAsset.sparrowAnims,
               animations: mergedAnims,
             });
           }
@@ -1559,12 +1874,25 @@ export async function importModPackage(
     }
   }
 
-  const ensureCharForSong = async (charId: string) => {
+  const ensureCharForSong = async (charId: string, fallbackIconHint?: string) => {
     if (!charId) return;
-    if (importedCharsById.has(charId.toLowerCase())) return;
+    const existingChar = importedCharsById.get(charId.toLowerCase());
+    if (existingChar) {
+      if (!existingChar.iconUrl && fallbackIconHint) {
+        const fallbackAsset = await resolveIconAsset(fallbackIconHint);
+        if (fallbackAsset.url) {
+          existingChar.iconUrl = fallbackAsset.url;
+          existingChar.iconSparrowAnims = fallbackAsset.sparrowAnims;
+        }
+      }
+      return;
+    }
     const { imgUrl, frames } = await resolveImageAndXml(`characters/${charId}`);
-    const iconUrl = resolveIconUrl(charId);
-    if (imgUrl || iconUrl) {
+    let iconAsset = await resolveIconAsset(charId);
+    if (!iconAsset.url && fallbackIconHint) {
+      iconAsset = await resolveIconAsset(fallbackIconHint);
+    }
+    if (imgUrl || iconAsset.url) {
       const { sparrowAnims, poseOffsets, extraAnimNames, hasDanceLeftRight } =
         matchCharacterAnimations(frames);
       const baseTemplate =
@@ -1580,19 +1908,26 @@ export async function importModPackage(
           mergedAnims[p] = { ...baseFallback, ...po };
         }
       });
+      const sampledColor = iconAsset.url
+        ? await extractDominantColorFromIcon(iconAsset.url, iconAsset.sparrowAnims)
+        : null;
+      const resolvedColor = sampledColor || baseTemplate.healthIconColor;
       registerChar({
         ...baseTemplate,
         id: charId,
         name: charId,
         flipX: false,
         isPsychFormat: false,
+        healthIconColor: resolvedColor,
+        primaryColor: resolvedColor,
         style: imgUrl ? 'custom' : baseTemplate.style,
         imageUrl: imgUrl,
         sparrowUrl: frames.length > 0 ? imgUrl : undefined,
         sparrowAnims: Object.keys(sparrowAnims).length > 0 ? sparrowAnims : undefined,
         extraAnimNames: extraAnimNames.length > 0 ? extraAnimNames : undefined,
         hasDanceLeftRight: hasDanceLeftRight || undefined,
-        iconUrl,
+        iconUrl: iconAsset.url,
+        iconSparrowAnims: iconAsset.sparrowAnims,
         animations: mergedAnims,
       });
     }
@@ -1815,9 +2150,13 @@ export async function importModPackage(
     const oppCharLower = (defaultChart.player2 || 'dad').toLowerCase();
     const gfCharLower = (defaultChart.gfVersion || 'gf').toLowerCase();
 
+    const weekMetaPre =
+      weekSongMetaBySlug.get(slug) ||
+      weekSongMetaBySlug.get((defaultChart.songName || '').toLowerCase());
+
     // Ensure song's characters & stage exist
     await ensureCharForSong(defaultChart.player1);
-    await ensureCharForSong(defaultChart.player2);
+    await ensureCharForSong(defaultChart.player2, weekMetaPre?.icon);
     await ensureCharForSong(defaultChart.gfVersion);
     ensureStageForSong(defaultChart.stage);
 
@@ -1992,6 +2331,16 @@ export async function importModPackage(
       null;
     const matchedNoteSheet = matchedNoteStyle?.sheet || null;
 
+    const splashSkinHint = String(songObjRaw.splashSkin || '').toLowerCase();
+    const splashHintKey = stripExt(splashSkinHint.split('/').pop() || splashSkinHint);
+    const matchedSplashSheet =
+      (splashHintKey
+        ? splashSheetsByKey.get(splashHintKey) ||
+          splashSheetsByKey.get(splashHintKey.replace(/[\s_-]+/g, ''))
+        : undefined) ||
+      defaultNoteSplashSheet ||
+      null;
+
     let matchedHurtNoteSheet: CustomNoteSheet | null = defaultHurtNoteSheet;
     for (const hHint of hurtTextureHints) {
       const candidate = hurtSheetsByKey.get(hHint);
@@ -2022,10 +2371,8 @@ export async function importModPackage(
     };
 
     const oppCharObj = importedCharsById.get(oppCharLower) || importedCharsById.get(gfCharLower);
-    const weekMeta =
-      weekSongMetaBySlug.get(slug) ||
-      weekSongMetaBySlug.get((defaultChart.songName || '').toLowerCase());
-    const oppIconFallback = weekMeta?.icon ? resolveIconUrl(weekMeta.icon) : undefined;
+    const weekMeta = weekMetaPre;
+    const oppIconFallback = weekMeta?.icon ? await resolveIconUrl(weekMeta.icon) : undefined;
 
     const mergedRatings: Partial<Record<Difficulty, number>> = { ...(defaultChart.ratings || {}) };
     (Object.values(charts) as Array<NormalizedChart | undefined>).forEach((ch) => {
@@ -2033,6 +2380,32 @@ export async function importModPackage(
         Object.assign(mergedRatings, ch.ratings);
       }
     });
+
+    const slugHealthBar = healthBarUrlBySlug.get(slug);
+    const isPixelSong =
+      arrowSkinHint.includes('pixel') || (defaultChart.stage || '').toLowerCase().includes('school');
+    const resolvedHbMain =
+      slugHealthBar?.main ||
+      (isPixelSong && pixelHealthBarUrl ? pixelHealthBarUrl : undefined) ||
+      defaultHealthBarUrl;
+    const resolvedHbOverlay = slugHealthBar?.overlay || defaultHealthBarOverlayUrl;
+    const matchedHealthBar: CustomHealthBarConfig | null = resolvedHbMain
+      ? {
+          id: `hb_${slug}`,
+          name: slugHealthBar?.main ? `${slug} Health Bar` : isPixelSong && pixelHealthBarUrl ? 'Pixel Health Bar' : 'Mod Health Bar',
+          imageUrl: resolvedHbMain,
+          overlayUrl: resolvedHbOverlay,
+          mode: 'auto',
+          pixelArt: isPixelSong || undefined,
+        }
+      : resolvedHbOverlay
+      ? {
+          id: `hb_${slug}_ov`,
+          name: 'Mod Health Bar Overlay',
+          imageUrl: resolvedHbOverlay,
+          mode: 'overlay',
+        }
+      : null;
 
     songs.push({
       id: `mod_${slug}_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
@@ -2066,6 +2439,10 @@ export async function importModPackage(
       noteSheet: matchedNoteSheet,
       hurtNoteSheet: matchedHurtNoteSheet,
       instakillNoteSheet: matchedInstakillNoteSheet,
+      noteSplashSheet: matchedSplashSheet,
+      healthBar: matchedHealthBar,
+      punchEventArtUrl: defaultPunchEventArtUrl,
+      punchEventFrame: defaultPunchEventFrame,
       availableNoteStyles: discoveredNoteStyles.length > 0 ? discoveredNoteStyles : undefined,
       selectedNoteStyleId: matchedNoteStyle?.id,
       diagnostics: {
@@ -2074,6 +2451,7 @@ export async function importModPackage(
         importedCharacterIds: importedCharIds,
         hasCustomNoteSheet: Boolean(matchedNoteSheet),
         hasHurtNoteSheet: Boolean(matchedHurtNoteSheet || matchedInstakillNoteSheet),
+        hasNoteSplashSheet: Boolean(matchedSplashSheet),
       },
       synthPreset: primaryFormat === 'vslice' ? 'pico' : primaryFormat === 'codename' ? 'cyber' : 'neon',
     });

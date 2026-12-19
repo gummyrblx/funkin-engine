@@ -6,6 +6,7 @@ import {
   NON_DEFAULT_NOTE_SHEET_RE,
   WARNING_NOTE_KEYWORD_RE,
 } from './parsers';
+import { isLikelyEventGraphicSheet, isSplashCustomNoteSheet } from './sparrow';
 
 const DB_NAME = 'fnf_studio_db_v1';
 const DB_VERSION = 1;
@@ -13,6 +14,222 @@ const STORE_WORKSPACE = 'workspace';
 const STORE_BLOBS = 'blobs';
 const WORKSPACE_KEY = 'main';
 const IDB_BLOB_PREFIX = 'idb-blob://';
+
+const FONT_DB_NAME = 'fnf_custom_font_db_v1';
+const FONT_DB_VERSION = 1;
+const STORE_FONTS = 'fonts';
+const ACTIVE_FONT_KEY = 'active';
+const FONT_LS_FALLBACK_KEY = 'fnf_studio_custom_font_v1';
+
+export interface PersistedCustomFont {
+  fontFamily: string;
+  fileName: string;
+  mimeType: string;
+  data: ArrayBuffer;
+  savedAt: number;
+}
+
+function inferMimeType(name: string, fallbackType?: string): string {
+  if (fallbackType) return fallbackType;
+  const lower = (name || '').toLowerCase();
+  if (lower.endsWith('.ttf')) return 'font/ttf';
+  if (lower.endsWith('.otf')) return 'font/otf';
+  if (lower.endsWith('.woff2')) return 'font/woff2';
+  if (lower.endsWith('.woff')) return 'font/woff';
+  if (lower.endsWith('.mp3')) return 'audio/mpeg';
+  if (lower.endsWith('.wav')) return 'audio/wav';
+  return 'audio/ogg';
+}
+
+function openFontDB(): Promise<IDBDatabase | null> {
+  if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+  return new Promise((resolve) => {
+    try {
+      const req = indexedDB.open(FONT_DB_NAME, FONT_DB_VERSION);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(STORE_FONTS)) {
+          db.createObjectStore(STORE_FONTS);
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+      req.onblocked = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+function arrayBufferToBase64(buf: ArrayBuffer): string {
+  const bytes = new Uint8Array(buf);
+  let binary = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+function base64ToArrayBuffer(b64: string): ArrayBuffer {
+  const binary = atob(b64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes.buffer;
+}
+
+export async function saveActiveCustomFontToIDB(font: PersistedCustomFont): Promise<boolean> {
+  // Request persistent storage so the browser won't evict the user's font under storage pressure
+  try {
+    if (typeof navigator !== 'undefined' && navigator.storage && typeof navigator.storage.persist === 'function') {
+      void navigator.storage.persist().catch(() => {});
+    }
+  } catch {}
+
+  const cleanData = font.data.slice(0);
+  const record: PersistedCustomFont = {
+    fontFamily: font.fontFamily,
+    fileName: font.fileName,
+    mimeType: inferMimeType(font.fileName, font.mimeType),
+    data: cleanData,
+    savedAt: font.savedAt || Date.now(),
+  };
+
+  let savedToIdb = false;
+  const db = await openFontDB();
+  if (db) {
+    savedToIdb = await new Promise<boolean>((resolve) => {
+      try {
+        const tx = db.transaction([STORE_FONTS], 'readwrite');
+        tx.objectStore(STORE_FONTS).put(record, ACTIVE_FONT_KEY);
+        tx.oncomplete = () => {
+          db.close();
+          resolve(true);
+        };
+        tx.onerror = () => {
+          db.close();
+          resolve(false);
+        };
+        tx.onabort = () => {
+          db.close();
+          resolve(false);
+        };
+      } catch {
+        db.close();
+        resolve(false);
+      }
+    });
+  }
+
+  // Fallback to localStorage only if IDB failed and the font is small enough (<= 1.5 MB)
+  try {
+    if (savedToIdb) {
+      localStorage.removeItem(FONT_LS_FALLBACK_KEY);
+    } else if (cleanData.byteLength <= 1_500_000) {
+      localStorage.setItem(
+        FONT_LS_FALLBACK_KEY,
+        JSON.stringify({
+          fontFamily: record.fontFamily,
+          fileName: record.fileName,
+          mimeType: record.mimeType,
+          dataB64: arrayBufferToBase64(cleanData),
+          savedAt: record.savedAt,
+        })
+      );
+      return true;
+    }
+  } catch {}
+
+  return savedToIdb;
+}
+
+export async function loadActiveCustomFontFromIDB(): Promise<PersistedCustomFont | null> {
+  const db = await openFontDB();
+  if (db) {
+    const idbFont = await new Promise<PersistedCustomFont | null>((resolve) => {
+      try {
+        const tx = db.transaction([STORE_FONTS], 'readonly');
+        const req = tx.objectStore(STORE_FONTS).get(ACTIVE_FONT_KEY);
+        tx.oncomplete = () => {
+          db.close();
+          const val = req.result as Partial<PersistedCustomFont> | undefined;
+          if (val?.data && val.fileName && val.fontFamily) {
+            resolve({
+              fontFamily: String(val.fontFamily),
+              fileName: String(val.fileName),
+              mimeType: inferMimeType(String(val.fileName), val.mimeType),
+              data: val.data instanceof ArrayBuffer ? val.data.slice(0) : (val.data as ArrayBuffer),
+              savedAt: Number(val.savedAt || Date.now()),
+            });
+          } else {
+            resolve(null);
+          }
+        };
+        tx.onerror = () => {
+          db.close();
+          resolve(null);
+        };
+      } catch {
+        db.close();
+        resolve(null);
+      }
+    });
+    if (idbFont) return idbFont;
+  }
+
+  try {
+    const raw = localStorage.getItem(FONT_LS_FALLBACK_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as {
+      fontFamily?: string;
+      fileName?: string;
+      mimeType?: string;
+      dataB64?: string;
+      savedAt?: number;
+    };
+    if (!parsed.dataB64 || !parsed.fileName || !parsed.fontFamily) return null;
+    return {
+      fontFamily: parsed.fontFamily,
+      fileName: parsed.fileName,
+      mimeType: inferMimeType(parsed.fileName, parsed.mimeType),
+      data: base64ToArrayBuffer(parsed.dataB64),
+      savedAt: Number(parsed.savedAt || Date.now()),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function clearActiveCustomFontFromIDB(): Promise<void> {
+  try {
+    localStorage.removeItem(FONT_LS_FALLBACK_KEY);
+  } catch {}
+  const db = await openFontDB();
+  if (!db) return;
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction([STORE_FONTS], 'readwrite');
+      tx.objectStore(STORE_FONTS).delete(ACTIVE_FONT_KEY);
+      tx.oncomplete = () => {
+        db.close();
+        resolve();
+      };
+      tx.onerror = () => {
+        db.close();
+        resolve();
+      };
+      tx.onabort = () => {
+        db.close();
+        resolve();
+      };
+    } catch {
+      db.close();
+      resolve();
+    }
+  });
+}
 
 export interface WorkspacePersistedState {
   importedMods: SongEntry[];
@@ -103,7 +320,7 @@ async function serializeAudioFileRef(
   if (!file || !(file instanceof Blob)) return null;
 
   const name = file.name || 'audio.ogg';
-  const type = file.type || 'audio/ogg';
+  const type = inferMimeType(name, file.type);
   let key = fileToBlobKey.get(file);
 
   if (key && persistedBlobKeys.has(key)) {
@@ -135,7 +352,7 @@ function deserializeAudioFileRef(
 
   const meta = raw as Partial<StoredFileRef>;
   const name = meta.name || 'audio.ogg';
-  const type = meta.type || 'audio/ogg';
+  const type = inferMimeType(name, meta.type);
 
   if (meta.blobKey) {
     const storedBlob = blobMap.get(meta.blobKey);
@@ -187,6 +404,21 @@ async function dehydrateSong(
     instakillNoteSheet = img ? { ...instakillNoteSheet, imageUrl: img } : null;
   }
 
+  let noteSplashSheet = song.noteSplashSheet ?? null;
+  if (noteSplashSheet?.imageUrl) {
+    const img = await resolveUrlForSave(noteSplashSheet.imageUrl, pendingBlobs);
+    noteSplashSheet = img ? { ...noteSplashSheet, imageUrl: img } : null;
+  }
+
+  let healthBar = song.healthBar ?? null;
+  if (healthBar?.imageUrl) {
+    const img = await resolveUrlForSave(healthBar.imageUrl, pendingBlobs);
+    const ov = healthBar.overlayUrl
+      ? await resolveUrlForSave(healthBar.overlayUrl, pendingBlobs)
+      : undefined;
+    healthBar = img ? { ...healthBar, imageUrl: img, overlayUrl: ov } : null;
+  }
+
   let availableNoteStyles = song.availableNoteStyles;
   if (Array.isArray(availableNoteStyles) && availableNoteStyles.length > 0) {
     const savedStyles = await Promise.all(
@@ -205,12 +437,19 @@ async function dehydrateSong(
     serializeAudioFileRef(song.voicesOpponentFile, pendingBlobs),
   ]);
 
+  const punchEventArtUrl = song.punchEventArtUrl
+    ? await resolveUrlForSave(song.punchEventArtUrl, pendingBlobs)
+    : undefined;
+
   return {
     ...song,
     packIconUrl,
     noteSheet,
     hurtNoteSheet,
     instakillNoteSheet,
+    noteSplashSheet,
+    healthBar,
+    punchEventArtUrl,
     availableNoteStyles,
     instBuffer: null,
     voicesBuffer: null,
@@ -435,9 +674,10 @@ export async function loadWorkspaceStateFromIDB(): Promise<WorkspacePersistedSta
         const extractedHurtStyles: ModNoteStyleOption[] = [];
 
         const isNormalStyleOption = (st: ModNoteStyleOption): boolean => {
+          if (isSplashCustomNoteSheet(st.sheet)) return false;
           const nm = (st.name || '').trim().toLowerCase();
           const idLow = (st.id || '').toLowerCase();
-          if (nm.startsWith('default')) return true;
+          if (nm.startsWith('default') && !idLow.includes('splash')) return true;
           return !NON_DEFAULT_NOTE_SHEET_RE.test(nm) && !NON_DEFAULT_NOTE_SHEET_RE.test(idLow);
         };
 
@@ -450,6 +690,9 @@ export async function loadWorkspaceStateFromIDB(): Promise<WorkspacePersistedSta
                   rehydrateUrl(s.noteSheet.imageUrl, blobMap, keyToObjectUrl, referencedKeys) || '',
               }
             : null;
+          if (noteSheet && isSplashCustomNoteSheet(noteSheet)) {
+            noteSheet = null;
+          }
           let hurtNoteSheet = s.hurtNoteSheet?.imageUrl
             ? {
                 ...s.hurtNoteSheet,
@@ -467,6 +710,38 @@ export async function loadWorkspaceStateFromIDB(): Promise<WorkspacePersistedSta
                     keyToObjectUrl,
                     referencedKeys
                   ) || '',
+              }
+            : null;
+          const noteSplashSheet = s.noteSplashSheet?.imageUrl
+            ? {
+                ...s.noteSplashSheet,
+                imageUrl:
+                  rehydrateUrl(
+                    s.noteSplashSheet.imageUrl,
+                    blobMap,
+                    keyToObjectUrl,
+                    referencedKeys
+                  ) || '',
+              }
+            : null;
+          const healthBar = s.healthBar?.imageUrl
+            ? {
+                ...s.healthBar,
+                imageUrl:
+                  rehydrateUrl(
+                    s.healthBar.imageUrl,
+                    blobMap,
+                    keyToObjectUrl,
+                    referencedKeys
+                  ) || '',
+                overlayUrl: s.healthBar.overlayUrl
+                  ? rehydrateUrl(
+                      s.healthBar.overlayUrl,
+                      blobMap,
+                      keyToObjectUrl,
+                      referencedKeys
+                    )
+                  : undefined,
               }
             : null;
 
@@ -496,12 +771,15 @@ export async function loadWorkspaceStateFromIDB(): Promise<WorkspacePersistedSta
           }
 
           let selectedNoteStyleId = s.selectedNoteStyleId;
-          if (selectedNoteStyleId && removedIds.has(selectedNoteStyleId)) {
+          if (
+            (selectedNoteStyleId && removedIds.has(selectedNoteStyleId)) ||
+            (selectedNoteStyleId !== 'engine' && !noteSheet)
+          ) {
             selectedNoteStyleId = normalStyles[0]?.id;
             noteSheet = normalStyles[0]?.sheet || null;
           }
 
-          // Re-sanitize saved mod chart noteKind values if old v2.8 keywords marked pressable notes as hurt
+          // Re-sanitize saved mod chart noteKind values on load (cleans old v2.8 false hurts and promotes newly recognized death/instakill notes)
           let fixedCharts = s.charts;
           if (s.isMod && s.charts) {
             const nextCharts: typeof s.charts = {};
@@ -509,14 +787,26 @@ export async function loadWorkspaceStateFromIDB(): Promise<WorkspacePersistedSta
               if (!ch) return;
               let changed = false;
               const updatedNotes = ch.notes.map((n) => {
-                if (!n.noteType || n.noteKind !== 'hurt') return n;
-                const lowType = n.noteType.toLowerCase();
-                if (!HURT_NOTE_KEYWORD_RE.test(lowType)) {
-                  const nextKind = classifyNoteKind(n.noteType);
-                  if (nextKind !== n.noteKind) {
+                if (!n.noteType) return n;
+                const nextKind = classifyNoteKind(n.noteType);
+                if (n.noteKind === 'hurt') {
+                  const lowType = n.noteType.toLowerCase();
+                  if (!HURT_NOTE_KEYWORD_RE.test(lowType) && nextKind !== n.noteKind) {
                     changed = true;
                     return { ...n, noteKind: nextKind };
                   }
+                  if (nextKind === 'instakill') {
+                    changed = true;
+                    return { ...n, noteKind: 'instakill' as const };
+                  }
+                  return n;
+                }
+                if (
+                  n.noteKind !== 'instakill' &&
+                  (nextKind === 'instakill' || nextKind === 'warning')
+                ) {
+                  changed = true;
+                  return { ...n, noteKind: nextKind };
                 }
                 return n;
               });
@@ -535,6 +825,9 @@ export async function loadWorkspaceStateFromIDB(): Promise<WorkspacePersistedSta
             noteSheet: noteSheet?.imageUrl ? noteSheet : null,
             hurtNoteSheet: hurtNoteSheet?.imageUrl ? hurtNoteSheet : null,
             instakillNoteSheet: instakillNoteSheet?.imageUrl ? instakillNoteSheet : null,
+            noteSplashSheet: noteSplashSheet?.imageUrl ? noteSplashSheet : null,
+            healthBar: healthBar?.imageUrl ? healthBar : null,
+            punchEventArtUrl: rehydrateUrl(s.punchEventArtUrl, blobMap, keyToObjectUrl, referencedKeys),
             availableNoteStyles: normalStyles.length > 0 ? normalStyles : undefined,
             selectedNoteStyleId,
             instBuffer: null,
@@ -700,6 +993,8 @@ export async function loadWorkspaceStateFromIDB(): Promise<WorkspacePersistedSta
           };
         };
 
+        let salvagedPunchArtUrl: string | undefined;
+        let salvagedPunchFrame: SongEntry['punchEventFrame'] = null;
         const customNoteTypesMap = new Map<string, CustomNoteTypeConfig>();
         if (Array.isArray(raw.customNoteTypes)) {
           (raw.customNoteTypes as CustomNoteTypeConfig[]).forEach((nt) => {
@@ -711,6 +1006,14 @@ export async function loadWorkspaceStateFromIDB(): Promise<WorkspacePersistedSta
                 }
               : null;
             const imgUrl = rehydrateUrl(nt.imageUrl, blobMap, keyToObjectUrl, referencedKeys);
+            // Strip misclassified punch/dodge event artwork from Note Creator (while salvaging its art for Punch events!)
+            if (isLikelyEventGraphicSheet(noteSheet, `${nt.id} ${nt.name}`)) {
+              if (!salvagedPunchArtUrl && (imgUrl || noteSheet?.imageUrl)) {
+                salvagedPunchArtUrl = noteSheet?.imageUrl || imgUrl;
+                salvagedPunchFrame = noteSheet?.notes.find(Boolean) || null;
+              }
+              return;
+            }
             const wasAutoV28Hurt =
               nt.hitAction === 'damage' &&
               (nt.description?.startsWith('Imported mod hurt note') ||
@@ -734,12 +1037,28 @@ export async function loadWorkspaceStateFromIDB(): Promise<WorkspacePersistedSta
           const low = cleanId.toLowerCase();
           const compact = low.replace(/[\s_-]+/g, '');
           if (!cleanId || customNoteTypesMap.has(low) || customNoteTypesMap.has(compact)) continue;
+          if (isLikelyEventGraphicSheet(hStyle.sheet, `${hStyle.id} ${hStyle.name}`)) {
+            if (!salvagedPunchArtUrl && hStyle.sheet.imageUrl) {
+              salvagedPunchArtUrl = hStyle.sheet.imageUrl;
+              salvagedPunchFrame = hStyle.sheet.notes.find(Boolean) || null;
+            }
+            continue;
+          }
           customNoteTypesMap.set(
             low,
             buildImportedNoteConfig(cleanId, hStyle.name, hStyle.sheet.imageUrl, hStyle.sheet)
           );
         }
         const customNoteTypes = Array.from(customNoteTypesMap.values());
+
+        if (salvagedPunchArtUrl) {
+          importedMods.forEach((modSong) => {
+            if (!modSong.punchEventArtUrl) {
+              modSong.punchEventArtUrl = salvagedPunchArtUrl;
+              modSong.punchEventFrame = salvagedPunchFrame;
+            }
+          });
+        }
 
         const assets: ModAsset[] = Array.isArray(raw.assets)
           ? (raw.assets as Array<Record<string, unknown>>).map((a) => ({

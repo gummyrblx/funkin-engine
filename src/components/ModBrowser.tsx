@@ -13,8 +13,43 @@ import { formatDisplayName } from '../engine/parsers';
 import { importModPackage } from '../engine/modImporter';
 import { BUILTIN_MOD_DEMOS } from '../engine/builtInSongs';
 import { loadSessionState, saveSessionState } from '../engine/storage';
-import { drawCharacter, drawStageLayers } from '../engine/renderer';
+import {
+  drawCharacter,
+  drawStageLayers,
+  getSingleIconFrameDataUrl,
+  preloadImage,
+} from '../engine/renderer';
 import { filterNormalNoteStyles, NoteStyleSelector } from './NoteStyleSelector';
+
+const PackIconImg: React.FC<{ iconUrl: string; alt: string; className?: string }> = ({
+  iconUrl,
+  alt,
+  className,
+}) => {
+  const [src, setSrc] = useState<string>(() => getSingleIconFrameDataUrl(iconUrl) || iconUrl);
+
+  useEffect(() => {
+    let cancelled = false;
+    setSrc(getSingleIconFrameDataUrl(iconUrl) || iconUrl);
+    void preloadImage(iconUrl).then(() => {
+      if (!cancelled) {
+        setSrc(getSingleIconFrameDataUrl(iconUrl) || iconUrl);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [iconUrl]);
+
+  return (
+    <img
+      src={src}
+      alt={alt}
+      referrerPolicy="no-referrer"
+      className={className}
+    />
+  );
+};
 
 interface ModBrowserProps {
   importedMods: SongEntry[];
@@ -674,11 +709,10 @@ export const ModBrowser: React.FC<ModBrowserProps> = ({
                       style={{ backgroundColor: `${pack.tintColor}30` }}
                     >
                       {pack.iconUrl ? (
-                        <img
-                          src={pack.iconUrl}
+                        <PackIconImg
+                          iconUrl={pack.iconUrl}
                           alt={pack.name}
-                          referrerPolicy="no-referrer"
-                          className="w-full h-full object-cover"
+                          className="w-full h-full object-contain"
                         />
                       ) : (
                         <span className="font-display text-lg font-extrabold text-white">
@@ -851,11 +885,10 @@ export const ModBrowser: React.FC<ModBrowserProps> = ({
                     style={{ backgroundColor: `${tint}55` }}
                   >
                     {selectedPack?.iconUrl ? (
-                      <img
-                        src={selectedPack.iconUrl}
+                      <PackIconImg
+                        iconUrl={selectedPack.iconUrl}
                         alt={selectedPack.name}
-                        referrerPolicy="no-referrer"
-                        className="w-full h-full object-cover"
+                        className="w-full h-full object-contain"
                       />
                     ) : (
                       <span className="font-display text-2xl font-extrabold text-white fnf-stroke-sm">
@@ -1017,8 +1050,8 @@ export const ModBrowser: React.FC<ModBrowserProps> = ({
                   </div>
                 </div>
 
-                {/* Mod Note Style Switcher (when multiple styles discovered in pack) */}
-                {filterNormalNoteStyles(selectedSong.availableNoteStyles).length > 1 && (
+                {/* Mod Note Style Switcher */}
+                {filterNormalNoteStyles(selectedSong.availableNoteStyles).length >= 1 && (
                   <div className="p-4 rounded-xl bg-white/[0.04] border border-white/10">
                     <NoteStyleSelector
                       styles={selectedSong.availableNoteStyles || []}
@@ -1219,7 +1252,7 @@ export const ModBrowser: React.FC<ModBrowserProps> = ({
                     Normal Note Sheet:{' '}
                     <span className={selectedSong.noteSheet ? 'text-lime-400 font-semibold' : 'text-slate-400'}>
                       {selectedSong.noteSheet
-                        ? filterNormalNoteStyles(selectedSong.availableNoteStyles).length > 1
+                        ? filterNormalNoteStyles(selectedSong.availableNoteStyles).length >= 1
                           ? `${
                               filterNormalNoteStyles(selectedSong.availableNoteStyles).find(
                                 (st) => st.id === selectedSong.selectedNoteStyleId

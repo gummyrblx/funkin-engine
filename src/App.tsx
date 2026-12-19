@@ -28,7 +28,7 @@ import {
   DEFAULT_GAME_CONFIG,
   loadCustomCharacters,
   loadCustomFontFromBlob,
-  loadCustomFontFromFile,
+  loadCustomFontFromBuffer,
   loadCustomNoteTypes,
   loadCustomSongs,
   loadCustomStages,
@@ -47,7 +47,10 @@ import {
   scoreKey,
 } from './engine/storage';
 import {
+  clearActiveCustomFontFromIDB,
+  loadActiveCustomFontFromIDB,
   loadWorkspaceStateFromIDB,
+  saveActiveCustomFontToIDB,
   saveWorkspaceStateToIDB,
 } from './engine/idbStorage';
 import { audioEngine } from './engine/audio';
@@ -63,9 +66,31 @@ import { ModBrowser } from './components/ModBrowser';
 import { CreditsScreen } from './components/CreditsScreen';
 import { ModdingStudio } from './components/studio/ModdingStudio';
 
+function detectMobileDevice(): boolean {
+  if (typeof window === 'undefined') return false;
+  const hasCoarse =
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(pointer: coarse)').matches;
+  const mobileUA = /Android|iPhone|iPad|iPod|Mobile|Tablet/i.test(navigator.userAgent);
+  const smallTouch =
+    navigator.maxTouchPoints > 0 && Math.min(window.innerWidth, window.innerHeight) < 960;
+  return hasCoarse || mobileUA || smallTouch;
+}
+
 export default function App() {
-  const [screen, setScreen] = useState<ScreenId>('TITLE');
+  const initialSession = useMemo(() => loadSessionState(), []);
+  const needsStartupTutorial = !initialSession.startupTutorialDone;
+  const [startsOnMobile] = useState<boolean>(() => detectMobileDevice());
+  const needsMobilePromptOnBoot =
+    needsStartupTutorial && startsOnMobile && !initialSession.mobileHitboxPromptDone;
+
+  const [screen, setScreen] = useState<ScreenId>(() =>
+    needsStartupTutorial && !needsMobilePromptOnBoot ? 'LOADING' : 'TITLE'
+  );
   const [fading, setFading] = useState(false);
+  const [showMobileHitboxPrompt, setShowMobileHitboxPrompt] = useState<boolean>(
+    needsMobilePromptOnBoot
+  );
 
   const [prefs, setPrefs] = useState<EnginePrefs>(() => loadPrefs());
   const [gameConfig, setGameConfig] = useState<GameCustomConfig>(() => loadGameConfig());
@@ -81,24 +106,68 @@ export default function App() {
   const [idbHydrated, setIdbHydrated] = useState<boolean>(false);
   const [saveStatus, setSaveStatus] = useState<string>('');
 
-  // Active gameplay / studio session (restored across reloads)
-  const initialSession = useMemo(() => loadSessionState(), []);
-  const [activeSongId, setActiveSongId] = useState<string>(
-    initialSession.activeSongId || BUILTIN_SONGS[0].id
+  // Active gameplay / studio session (restored across reloads, or Tutorial at startup)
+  const [activeSongId, setActiveSongId] = useState<string>(() =>
+    needsStartupTutorial ? 'tutorial' : initialSession.activeSongId || BUILTIN_SONGS[0].id
   );
-  const [activeDifficulty, setActiveDifficulty] = useState<Difficulty>(
-    initialSession.activeDifficulty || 'normal'
+  const [activeDifficulty, setActiveDifficulty] = useState<Difficulty>(() =>
+    needsStartupTutorial ? 'normal' : initialSession.activeDifficulty || 'normal'
   );
   const [playStartMs, setPlayStartMs] = useState<number>(0);
   const [isPlaytest, setIsPlaytest] = useState<boolean>(false);
   const [studioCursorMs, setStudioCursorMs] = useState<number>(0);
   const [storyContext, setStoryContext] = useState<{ queue: SongEntry[]; index: number } | null>(null);
   const [lastResults, setLastResults] = useState<PlayResults | null>(null);
-  const [playReturnScreen, setPlayReturnScreen] = useState<ScreenId>('FREEPLAY');
+  const [playReturnScreen, setPlayReturnScreen] = useState<ScreenId>(() =>
+    needsStartupTutorial ? 'MAIN_MENU' : 'FREEPLAY'
+  );
 
   useEffect(() => {
     saveSessionState({ activeSongId, activeDifficulty });
   }, [activeSongId, activeDifficulty]);
+
+  const [isMobilePortrait, setIsMobilePortrait] = useState(false);
+
+  const tryLockLandscape = useCallback(async (withFullscreen: boolean = false) => {
+    try {
+      if (withFullscreen && !document.fullscreenElement && document.documentElement.requestFullscreen) {
+        await document.documentElement.requestFullscreen().catch(() => {});
+      }
+      const orient = window.screen.orientation as ScreenOrientation & {
+        lock?: (orientation: string) => Promise<void>;
+      };
+      if (orient && typeof orient.lock === 'function') {
+        await orient.lock('landscape').catch(() => {});
+      }
+    } catch {}
+  }, []);
+
+  useEffect(() => {
+    const checkOrientation = () => {
+      const isMobile = detectMobileDevice();
+      const portrait = window.innerHeight > window.innerWidth;
+      setIsMobilePortrait(isMobile && portrait);
+      if (isMobile) {
+        const curSession = loadSessionState();
+        if (!curSession.startupTutorialDone && !curSession.mobileHitboxPromptDone) {
+          setShowMobileHitboxPrompt(true);
+        }
+      }
+    };
+
+    checkOrientation();
+    window.addEventListener('resize', checkOrientation);
+    window.addEventListener('orientationchange', checkOrientation);
+    const onFirstTouch = () => {
+      void tryLockLandscape(false);
+    };
+    window.addEventListener('touchstart', onFirstTouch, { passive: true, once: true });
+    return () => {
+      window.removeEventListener('resize', checkOrientation);
+      window.removeEventListener('orientationchange', checkOrientation);
+      window.removeEventListener('touchstart', onFirstTouch);
+    };
+  }, [tryLockLandscape]);
 
   const latestWorkspaceRef = useRef({
     importedMods,
@@ -119,6 +188,38 @@ export default function App() {
     customFont: customFontAsset,
   };
 
+  const activeFontLoadedRef = useRef<boolean>(false);
+
+  // Hydrate the active custom TTF/OTF font immediately from its dedicated persistent store
+  useEffect(() => {
+    let cancelled = false;
+    void loadActiveCustomFontFromIDB()
+      .then(async (savedFont) => {
+        if (cancelled || activeFontLoadedRef.current || !savedFont?.data) return;
+        activeFontLoadedRef.current = true;
+        try {
+          const loadedFamily = await loadCustomFontFromBuffer(savedFont.data, savedFont.fileName || savedFont.fontFamily);
+          if (cancelled) return;
+          try {
+            const restoredFile = new File([savedFont.data.slice(0)], savedFont.fileName, {
+              type: savedFont.mimeType || 'font/ttf',
+            });
+            setCustomFontAsset({ name: savedFont.fileName, file: restoredFile });
+          } catch {}
+          setPrefs((prev) => {
+            if (prev.customFontName === savedFont.fileName) return prev;
+            const next = { ...prev, customFontName: savedFont.fileName || loadedFamily };
+            savePrefs(next);
+            return next;
+          });
+        } catch {}
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   // Hydrate full workspace (mods, charts, modcharts, characters, stages, note types, assets, custom font, inst/vocals) from IndexedDB on load
   useEffect(() => {
     let cancelled = false;
@@ -136,13 +237,28 @@ export default function App() {
           if (persisted.assets && persisted.assets.length > 0) {
             setAssets(persisted.assets);
           }
-          if (persisted.customFont?.file && persisted.customFont.name) {
+          // One-time migration for fonts saved before the dedicated font store existed
+          if (!activeFontLoadedRef.current && persisted.customFont?.file && persisted.customFont.name) {
+            const legacyFile = persisted.customFont.file;
+            const legacyName = persisted.customFont.name;
             setCustomFontAsset(persisted.customFont);
-            void loadCustomFontFromBlob(persisted.customFont.file, persisted.customFont.name)
-              .then((fontName) => {
+            void loadCustomFontFromBlob(legacyFile, legacyName)
+              .then(async (fontName) => {
+                if (activeFontLoadedRef.current || cancelled) return;
+                activeFontLoadedRef.current = true;
+                try {
+                  const buf = await legacyFile.arrayBuffer();
+                  await saveActiveCustomFontToIDB({
+                    fontFamily: fontName,
+                    fileName: legacyName,
+                    mimeType: legacyFile.type || (legacyName.toLowerCase().endsWith('.otf') ? 'font/otf' : 'font/ttf'),
+                    data: buf,
+                    savedAt: Date.now(),
+                  });
+                } catch {}
                 if (!cancelled) {
                   setPrefs((prev) => {
-                    const next = { ...prev, customFontName: fontName };
+                    const next = { ...prev, customFontName: legacyName };
                     savePrefs(next);
                     return next;
                   });
@@ -282,8 +398,10 @@ export default function App() {
 
   const handleUpdatePrefs = useCallback((patch: Partial<EnginePrefs>) => {
     if ('customFontName' in patch && patch.customFontName === null) {
+      activeFontLoadedRef.current = false;
       setCustomFontAsset(null);
       document.documentElement.style.removeProperty('--fnf-font-display');
+      void clearActiveCustomFontFromIDB();
     }
     setPrefs((prev) => {
       const next = { ...prev, ...patch };
@@ -308,11 +426,28 @@ export default function App() {
   const handleLoadFontFile = useCallback(
     async (file: File) => {
       try {
-        const fontName = await loadCustomFontFromFile(file);
-        setCustomFontAsset({ name: fontName, file });
-        handleUpdatePrefs({ customFontName: fontName });
+        const rawBuffer = await file.arrayBuffer();
+        const fontFamily = await loadCustomFontFromBuffer(rawBuffer, file.name);
+        const displayName = file.name || fontFamily;
+        const mimeType =
+          file.type || (displayName.toLowerCase().endsWith('.otf') ? 'font/otf' : 'font/ttf');
+        activeFontLoadedRef.current = true;
+        // Persist immediately in the dedicated font DB so it never disappears on reload or failed mod saves
+        const saved = await saveActiveCustomFontToIDB({
+          fontFamily,
+          fileName: displayName,
+          mimeType,
+          data: rawBuffer,
+          savedAt: Date.now(),
+        });
+        const durableFile = new File([rawBuffer.slice(0)], displayName, { type: mimeType });
+        setCustomFontAsset({ name: displayName, file: durableFile });
+        handleUpdatePrefs({ customFontName: displayName });
+        if (saved) setSaveStatus('Font saved to browser');
         audioEngine.playUIConfirm();
-      } catch {}
+      } catch (err) {
+        console.error('Failed to load custom font:', err);
+      }
     },
     [handleUpdatePrefs]
   );
@@ -557,11 +692,28 @@ export default function App() {
     [transitionTo]
   );
 
+  const handleSelectMobileHitboxStyle = useCallback(
+    (style: 'psych' | 'fnf_mobile') => {
+      audioEngine.ensureContext();
+      audioEngine.playUIConfirm();
+      void tryLockLandscape(false);
+      handleUpdatePrefs({
+        mobileHitboxes: 'auto',
+        mobileHitboxStyle: style,
+      });
+      saveSessionState({ mobileHitboxPromptDone: true });
+      setShowMobileHitboxPrompt(false);
+      const tutorialSong = BUILTIN_SONGS.find((s) => s.id === 'tutorial') || BUILTIN_SONGS[0];
+      startSong(tutorialSong, 'normal', { returnTo: 'MAIN_MENU' });
+    },
+    [handleUpdatePrefs, startSong, tryLockLandscape]
+  );
+
   const activeSong = allSongs.find((s) => s.id === activeSongId) || BUILTIN_SONGS[0];
 
   return (
-    <div className="relative w-full h-screen bg-[#0B0B12] overflow-hidden">
-      {screen === 'TITLE' && (
+    <div className="relative w-full h-[100dvh] bg-[#0B0B12] overflow-hidden">
+      {screen === 'TITLE' && !showMobileHitboxPrompt && (
         <TitleScreen
           gameConfig={gameConfig}
           menuFpsCap={prefs.menuFpsCap}
@@ -735,7 +887,7 @@ export default function App() {
         />
       )}
 
-      {screen === 'LOADING' && (
+      {screen === 'LOADING' && !showMobileHitboxPrompt && (
         <LoadingScreen
           song={activeSong}
           difficulty={activeDifficulty}
@@ -743,13 +895,16 @@ export default function App() {
           stages={stages}
           onReady={() => transitionTo('PLAY')}
           onCancel={() => {
+            if (activeSong.id === 'tutorial') {
+              saveSessionState({ startupTutorialDone: true });
+            }
             if (!isPlaytest) audioEngine.startMenuTheme();
             transitionTo(playReturnScreen);
           }}
         />
       )}
 
-      {screen === 'PLAY' && (
+      {screen === 'PLAY' && !showMobileHitboxPrompt && (
         <PlayState
           key={`${activeSong.id}_${activeDifficulty}`}
           song={activeSong}
@@ -779,6 +934,9 @@ export default function App() {
             transitionTo('STUDIO');
           }}
           onFinish={(results) => {
+            if (results.songId === 'tutorial') {
+              saveSessionState({ startupTutorialDone: true });
+            }
             let isNewBest = false;
             if (!results.isPlaytest && !prefs.botplay) {
               const prevBest = scores[scoreKey(results.songId, results.difficulty)];
@@ -796,6 +954,9 @@ export default function App() {
             transitionTo('RESULTS');
           }}
           onExit={() => {
+            if (activeSong.id === 'tutorial') {
+              saveSessionState({ startupTutorialDone: true });
+            }
             if (!isPlaytest) audioEngine.startMenuTheme();
             transitionTo(playReturnScreen);
           }}
@@ -854,6 +1015,121 @@ export default function App() {
           fading ? 'opacity-100' : 'opacity-0'
         }`}
       />
+
+      {/* Mobile Startup Hitbox Preference Prompt (Psych vs FNF Mobile Port) */}
+      {showMobileHitboxPrompt && !isMobilePortrait && (
+        <div className="fixed inset-0 z-[90] bg-[#07080F]/95 backdrop-blur-md flex items-center justify-center p-4 sm:p-6 select-none overflow-y-auto">
+          <div className="w-full max-w-3xl bg-[#101222] border-4 border-black rounded-2xl p-5 sm:p-7 shadow-2xl space-y-5">
+            <div className="text-center space-y-1.5">
+              <h2 className="font-display text-2xl sm:text-3xl font-extrabold text-white fnf-stroke tracking-wide">
+                CHOOSE YOUR MOBILE HITBOXES
+              </h2>
+              <p className="text-xs sm:text-sm text-slate-300">
+                Before starting the Tutorial, pick the touch control layout you prefer:
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <button
+                type="button"
+                onClick={() => handleSelectMobileHitboxStyle('psych')}
+                className="group min-h-[140px] text-left p-5 rounded-xl bg-slate-900/90 hover:bg-cyan-500/15 border-2 border-cyan-400/50 hover:border-cyan-300 transition-all active:scale-[0.98] flex flex-col justify-between gap-4"
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <div className="font-display text-xl sm:text-2xl font-extrabold text-cyan-300 fnf-stroke-sm">
+                      Are you used to Psych?
+                    </div>
+                    <p className="text-xs sm:text-sm text-slate-300 mt-1 leading-relaxed">
+                      Enables Psych Hitboxes with full-screen vertical touch columns across your lanes.
+                    </p>
+                  </div>
+                </div>
+                <div className="grid grid-cols-4 gap-1 h-12 rounded-lg overflow-hidden border border-white/15 bg-black/50 p-1">
+                  <div className="rounded bg-[#C24B99]/40 border border-[#C24B99]/60" />
+                  <div className="rounded bg-[#00FFFF]/40 border border-[#00FFFF]/60" />
+                  <div className="rounded bg-[#12FA05]/40 border border-[#12FA05]/60" />
+                  <div className="rounded bg-[#F9393F]/40 border border-[#F9393F]/60" />
+                </div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => handleSelectMobileHitboxStyle('fnf_mobile')}
+                className="group min-h-[140px] text-left p-5 rounded-xl bg-slate-900/90 hover:bg-pink-500/15 border-2 border-pink-400/50 hover:border-pink-300 transition-all active:scale-[0.98] flex flex-col justify-between gap-4"
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <div className="font-display text-xl sm:text-2xl font-extrabold text-pink-300 fnf-stroke-sm">
+                      Are you used to FNF Mobile Port?
+                    </div>
+                    <p className="text-xs sm:text-sm text-slate-300 mt-1 leading-relaxed">
+                      Enables FNF Mobile Port Hitboxes with split left &amp; right directional arrow pads.
+                    </p>
+                  </div>
+                </div>
+                <div className="flex items-end justify-between h-12 rounded-lg border border-white/15 bg-black/50 px-2 py-1.5">
+                  <div className="flex gap-1.5 h-full">
+                    <div className="w-8 h-full rounded-md bg-[#C24B99]/45 border border-[#C24B99]/80 flex items-center justify-center text-[10px] font-bold text-white">
+                      ←
+                    </div>
+                    <div className="w-8 h-full rounded-md bg-[#00FFFF]/45 border border-[#00FFFF]/80 flex items-center justify-center text-[10px] font-bold text-white">
+                      ↓
+                    </div>
+                  </div>
+                  <div className="flex gap-1.5 h-full">
+                    <div className="w-8 h-full rounded-md bg-[#12FA05]/45 border border-[#12FA05]/80 flex items-center justify-center text-[10px] font-bold text-white">
+                      ↑
+                    </div>
+                    <div className="w-8 h-full rounded-md bg-[#F9393F]/45 border border-[#F9393F]/80 flex items-center justify-center text-[10px] font-bold text-white">
+                      →
+                    </div>
+                  </div>
+                </div>
+              </button>
+            </div>
+
+            <p className="text-center text-xs text-slate-400">
+              You can switch hitbox styles anytime in Options → Controls or the Pause Menu.
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* Mobile Landscape-Only Guard Overlay */}
+      {isMobilePortrait && (
+        <div className="fixed inset-0 z-[100] bg-[#07080F] flex flex-col items-center justify-center p-6 text-center select-none">
+          <div className="w-20 h-20 mb-6 rounded-2xl bg-pink-500/15 border-2 border-pink-400/60 flex items-center justify-center animate-pulse">
+            <svg
+              viewBox="0 0 64 64"
+              className="w-12 h-12 text-cyan-300"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="3.5"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              <rect x="8" y="18" width="44" height="28" rx="5" />
+              <line x1="46" y1="28" x2="46" y2="36" />
+              <path d="M22 10c6-5 16-5 22 1" />
+              <polyline points="41 12 45 12 45 8" />
+            </svg>
+          </div>
+          <h2 className="font-display text-3xl font-extrabold text-white fnf-stroke tracking-wide mb-2">
+            ROTATE TO LANDSCAPE
+          </h2>
+          <p className="text-sm text-slate-300 max-w-xs leading-relaxed mb-6">
+            Mobile play is locked to <span className="text-cyan-300 font-bold">Landscape Mode</span> for Psych Engine Hitboxes and full-width charts.
+          </p>
+          <button
+            type="button"
+            onClick={() => void tryLockLandscape(true)}
+            className="px-6 py-3 rounded-xl bg-cyan-400 hover:bg-cyan-300 text-slate-950 font-display text-base font-extrabold tracking-wide shadow-lg active:scale-95"
+          >
+            LOCK LANDSCAPE &amp; FULLSCREEN
+          </button>
+        </div>
+      )}
     </div>
   );
 }

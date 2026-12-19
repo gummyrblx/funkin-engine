@@ -1,4 +1,4 @@
-import { CharacterPose, CustomNoteSheet, PoseOffset, SparrowFrame } from './types';
+import { CharacterPose, CustomNoteSheet, CustomNoteSplashSheet, PoseOffset, SparrowFrame } from './types';
 
 function extractFrameNumber(name: string): number {
   const m = /(\d+)$/.exec(name.trim());
@@ -249,8 +249,51 @@ export function matchCharacterAnimations(
   };
 }
 
+export function isSparrowSplashSheet(allFrames: SparrowFrame[]): boolean {
+  if (allFrames.length === 0) return false;
+  let splashCount = 0;
+  let noteSkinCueCount = 0;
+  for (const fr of allFrames) {
+    const n = fr.name.toLowerCase();
+    if (/splash|hitfx|hit[_-]?spark|note[_-\s]?impact/.test(n)) splashCount++;
+    if (
+      /arrow(left|down|up|right)|static|press|confirm|hold\s*piece|hold\s*end|tail|\bend\b/.test(n) &&
+      !/splash/.test(n)
+    ) {
+      noteSkinCueCount++;
+    }
+  }
+  return splashCount > 0 && noteSkinCueCount === 0;
+}
+
+export function isSplashCustomNoteSheet(sheet?: CustomNoteSheet | null): boolean {
+  if (!sheet) return false;
+  const hasReceptorOrPress =
+    sheet.receptors.some(Boolean) || sheet.presses.some(Boolean) || sheet.confirms.some(Boolean);
+  if (hasReceptorOrPress) return false;
+  return sheet.notes.some(
+    (fr) => Boolean(fr) && /splash|hitfx|hit[_-]?spark|note[_-\s]?impact/i.test(fr!.name)
+  );
+}
+
+export function isLikelyEventGraphicSheet(sheet?: CustomNoteSheet | null, nameHint?: string): boolean {
+  if (!sheet) return false;
+  const hasReceptorOrPress =
+    sheet.receptors.some(Boolean) || sheet.presses.some(Boolean) || sheet.confirms.some(Boolean);
+  if (hasReceptorOrPress) return false;
+  const validNotes = sheet.notes.filter((fr): fr is SparrowFrame => Boolean(fr));
+  if (validNotes.length === 0) return true;
+  const firstFrameName = validNotes[0].name;
+  const allSameFrame = validNotes.every((fr) => fr.name === firstFrameName);
+  const lowName = `${nameHint || ''} ${firstFrameName}`.toLowerCase();
+  const hasExplicitNoteWord = /\b(note|notes|arrow|receptor|mine|hurt|death|halo|instakill|bullet|spike)\b/i.test(lowName);
+  const hasEventWord = /punch|dodge|spacebar|space\s*bar|warning|warn|alert|mechanic|boxing|glove|event/i.test(lowName);
+  return allSameFrame && hasEventWord && !hasExplicitNoteWord;
+}
+
 export function matchNoteSheetFrames(allFrames: SparrowFrame[], imageUrl: string): CustomNoteSheet | null {
   if (allFrames.length === 0) return null;
+  if (isSparrowSplashSheet(allFrames)) return null;
 
   const findFirst = (patterns: RegExp[], excludeRe?: RegExp): SparrowFrame | null => {
     for (const re of patterns) {
@@ -260,7 +303,7 @@ export function matchNoteSheetFrames(allFrames: SparrowFrame[], imageUrl: string
     return null;
   };
 
-  const NOTE_HEAD_EXCLUDE = /hold|tail|end|piece|press|confirm|static|cover|splash|arrow/i;
+  const NOTE_HEAD_EXCLUDE = /hold|tail|end|piece|press|confirm|static|cover|splash|arrow|impact|hitfx/i;
 
   const notes: CustomNoteSheet['notes'] = [
     findFirst(
@@ -281,10 +324,13 @@ export function matchNoteSheetFrames(allFrames: SparrowFrame[], imageUrl: string
     ),
   ];
 
-  // Fallback for monochrome hurt/mine sheets where all 4 directions share 1-4 frames
+  // Fallback for monochrome hurt/mine/death note sheets ONLY when frames explicitly mention note/hurt/mine/death/halo
+  // (Never match generic /0000$/ animated sprites like punch/dodge event graphics or warning prompts!)
   if (notes.filter(Boolean).length === 0 && allFrames.length > 0) {
-    const fallbackFrame =
-      findFirst([/hurt/i, /mine/i, /note/i, /0000$/], /hold|tail|end|piece|splash|cover/i) || allFrames[0];
+    const fallbackFrame = findFirst(
+      [/hurt/i, /mine/i, /death/i, /halo/i, /instakill/i, /\bnote\b/i],
+      /hold|tail|end|piece|splash|cover|impact|hitfx|punch|dodge|spacebar|event/i
+    );
     if (fallbackFrame) {
       notes[0] = fallbackFrame;
       notes[1] = fallbackFrame;
@@ -333,6 +379,149 @@ export function matchNoteSplashFrames(allFrames: SparrowFrame[]): SparrowFrame[]
   if (splashMatches.length > 0) {
     return splashMatches.sort((a, b) => extractFrameNumber(a.name) - extractFrameNumber(b.name));
   }
-  // Fallback: any animation frames with numbers
   return allFrames.slice(0, 16);
 }
+
+export function matchNoteSplashSheet(
+  allFrames: SparrowFrame[],
+  imageUrl: string
+): CustomNoteSplashSheet | null {
+  if (allFrames.length === 0 || !imageUrl) return null;
+
+  // Group frames by animation prefix (e.g. "note splash purple 10000" -> "note splash purple 1")
+  const groups = new Map<string, SparrowFrame[]>();
+  for (const fr of allFrames) {
+    // Strip trailing 4-digit frame counter (0000..0015), preserving variant digit like "purple 1" vs "purple 2"
+    const clean = fr.name.trim();
+    const m = /^(.*?)(\d{4})$/.exec(clean);
+    const key = (m ? m[1] : clean.replace(/\d+$/, '')).trim().toLowerCase() || clean.toLowerCase();
+    const list = groups.get(key) || [];
+    list.push(fr);
+    groups.set(key, list);
+  }
+  for (const list of groups.values()) {
+    list.sort((a, b) => extractFrameNumber(a.name) - extractFrameNumber(b.name));
+  }
+
+  const pickSequence = (patterns: RegExp[]): SparrowFrame[] => {
+    for (const re of patterns) {
+      for (const [key, list] of groups.entries()) {
+        if (re.test(key) && list.length > 0) {
+          return list;
+        }
+      }
+    }
+    return [];
+  };
+
+  const leftSeq = pickSequence([
+    /purple/i,
+    /(?:^|[^a-z])left|splash[_-]?left|note[_-]?left|arrow[_-]?left/i,
+    /lane\s*0/i,
+  ]);
+  const downSeq = pickSequence([
+    /blue/i,
+    /(?:^|[^a-z])down|splash[_-]?down|note[_-]?down|arrow[_-]?down/i,
+    /lane\s*1/i,
+  ]);
+  const upSeq = pickSequence([
+    /green/i,
+    /(?:^|[^a-z])up(?:\d|$|[^a-z])|splash[_-]?up|note[_-]?up|arrow[_-]?up/i,
+    /lane\s*2/i,
+  ]);
+  const rightSeq = pickSequence([
+    /red/i,
+    /(?:^|[^a-z])right|splash[_-]?right|note[_-]?right|arrow[_-]?right/i,
+    /lane\s*3/i,
+  ]);
+
+  const firstGroup = Array.from(groups.values())[0] || matchNoteSplashFrames(allFrames);
+  const fallback = leftSeq.length > 0 ? leftSeq : downSeq.length > 0 ? downSeq : firstGroup;
+
+  if (
+    leftSeq.length === 0 &&
+    downSeq.length === 0 &&
+    upSeq.length === 0 &&
+    rightSeq.length === 0 &&
+    fallback.length === 0
+  ) {
+    return null;
+  }
+
+  return {
+    imageUrl,
+    lanes: [
+      leftSeq.length > 0 ? leftSeq : fallback,
+      downSeq.length > 0 ? downSeq : fallback,
+      upSeq.length > 0 ? upSeq : fallback,
+      rightSeq.length > 0 ? rightSeq : fallback,
+    ],
+    fallback,
+  };
+}
+
+export function matchIconSparrowAnimations(allFrames: SparrowFrame[]): {
+  normal?: SparrowFrame[];
+  danger?: SparrowFrame[];
+  winning?: SparrowFrame[];
+} | null {
+  if (allFrames.length === 0) return null;
+
+  const groups = new Map<string, SparrowFrame[]>();
+  for (const fr of allFrames) {
+    const clean = fr.name.trim();
+    const m = /^(.*?)(\d{3,4})$/.exec(clean);
+    const key = (m ? m[1] : clean.replace(/\d+$/, '')).trim().toLowerCase() || clean.toLowerCase();
+    const list = groups.get(key) || [];
+    list.push(fr);
+    groups.set(key, list);
+  }
+  for (const list of groups.values()) {
+    list.sort((a, b) => extractFrameNumber(a.name) - extractFrameNumber(b.name));
+  }
+
+  const pickByPatterns = (patterns: RegExp[]): SparrowFrame[] | undefined => {
+    for (const re of patterns) {
+      for (const [key, list] of groups.entries()) {
+        if (re.test(key) && list.length > 0) return list;
+      }
+    }
+    return undefined;
+  };
+
+  let normal = pickByPatterns([
+    /\b(normal|neutral|idle|calm|default)\b/i,
+    /normal|neutral|idle/i,
+    /icon[_-]?0$/i,
+  ]);
+  let danger = pickByPatterns([
+    /\b(losing|lose|danger|hurt|panic|scared|dead|dying)\b/i,
+    /losing|lose|danger|hurt/i,
+    /icon[_-]?1$/i,
+  ]);
+  let winning = pickByPatterns([
+    /\b(winning|win|happy|smug|cocky)\b/i,
+    /winning|win|happy/i,
+    /icon[_-]?2$/i,
+  ]);
+
+  if (!normal && !danger && !winning) {
+    const ordered = [...allFrames].sort((a, b) => extractFrameNumber(a.name) - extractFrameNumber(b.name));
+    if (ordered.length === 2) {
+      normal = [ordered[0]];
+      danger = [ordered[1]];
+    } else if (ordered.length === 3) {
+      normal = [ordered[0]];
+      danger = [ordered[1]];
+      winning = [ordered[2]];
+    } else {
+      normal = ordered;
+    }
+  } else if (!normal) {
+    const fallbackGroup = Array.from(groups.values()).find((g) => g !== danger && g !== winning);
+    normal = fallbackGroup || danger || winning;
+  }
+
+  return normal || danger || winning ? { normal, danger, winning } : null;
+}
+

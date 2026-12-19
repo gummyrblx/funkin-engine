@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   CharacterConfig,
+  CharacterPose,
   ChartEvent,
   ChartNote,
   CustomNoteTypeConfig,
@@ -13,7 +14,7 @@ import {
 } from '../../engine/types';
 import { audioEngine } from '../../engine/audio';
 import { exportChartToJson } from '../../engine/parsers';
-import { drawCustomTypeNoteShape, preloadImage } from '../../engine/renderer';
+import { drawCharacter, drawCustomTypeNoteShape, drawStageLayers, preloadImage } from '../../engine/renderer';
 import {
   BUILTIN_NOTE_TYPES,
   clampKeyCount,
@@ -53,13 +54,32 @@ const EVENT_TYPES: EventKind[] = [
   'AltAnimation',
   'PlayAnimation',
   'Punch',
+  'Black Bars',
   'Change Character',
+  'Change Stage',
   'Screen Shake',
   'Screen Rotate',
   'Camera Rotate',
   'ModchartEffect',
   'Hey!',
 ];
+
+function formatEventLabel(evName: string): string {
+  const low = evName.trim().toLowerCase();
+  if (low === 'punch' || low === 'punch!' || low === 'matt punch' || low === 'boxing punch' || low === 'punch mechanic' || low === 'dodge' || low === 'space dodge' || low === 'space to dodge') {
+    return 'Punch (Space to Dodge)';
+  }
+  if (low === 'black bars' || low === 'blackbars' || low === 'cinema bars' || low === 'letterbox') {
+    return 'Black Bars (Letterbox)';
+  }
+  if (low === 'change character' || low === 'changecharacter' || low === 'swap character') {
+    return 'Change Character';
+  }
+  if (low === 'change stage' || low === 'changestage' || low === 'swap stage') {
+    return 'Change Stage';
+  }
+  return evName;
+}
 
 export const ChartEditor: React.FC<ChartEditorProps> = ({
   song,
@@ -117,8 +137,19 @@ export const ChartEditor: React.FC<ChartEditorProps> = ({
   const [showWaveform, setShowWaveform] = useState(settings.showWaveform);
   const [patternTarget, setPatternTarget] = useState<'bf' | 'dad'>('bf');
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [loopSection, setLoopSection] = useState(false);
+  const [showCharPreview, setShowCharPreview] = useState(true);
+  const [previewFocus, setPreviewFocus] = useState<'all' | 'dad' | 'dad2' | 'bf'>('all');
+  const [hoverSnap, setHoverSnap] = useState<{
+    timeMs: number;
+    lane: number;
+    isPlayer: boolean;
+  } | null>(null);
 
   const minimapCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const charPreviewCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const chartRef = useRef(chart);
+  chartRef.current = chart;
   const dragSustainRef = useRef<{
     noteId: string;
     anchorMs: number;
@@ -131,13 +162,13 @@ export const ChartEditor: React.FC<ChartEditorProps> = ({
   const cursorRef = useRef(cursorMs);
   cursorRef.current = cursorMs;
 
-  const beatMs = (60 / (chart.bpm || 120)) * 1000;
+  const beatMs = (60 / Math.max(40, chart.bpm || 120)) * 1000;
   const sectionMs = beatMs * 4;
   const curSection = Math.max(0, Math.floor(cursorMs / sectionMs));
 
   // Precompute mono peak buckets (every 12ms) for Audio Waveform backdrop
   const waveformBuckets = useMemo(() => {
-    const buf = song.voicesBuffer || song.instBuffer;
+    const buf = song.voicesBuffer || song.voicesOpponentBuffer || song.instBuffer;
     if (!buf) return null;
     const ch0 = buf.getChannelData(0);
     const ch1 = buf.numberOfChannels > 1 ? buf.getChannelData(1) : null;
@@ -198,6 +229,22 @@ export const ChartEditor: React.FC<ChartEditorProps> = ({
       if (nt.imageUrl) void preloadImage(nt.imageUrl);
     });
   }, [mergedNoteTypes]);
+
+  // Preload characters & stage layers used in the live Chart Editor Character Preview
+  useEffect(() => {
+    const charIds = [chart.player1 || song.bfChar, chart.player2 || song.dadChar, chart.gfVersion || song.gfChar, song.dad2Char].filter(Boolean) as string[];
+    charIds.forEach((cid) => {
+      const low = cid.toLowerCase();
+      const ch = characters.find((c) => c.id.toLowerCase() === low || c.name.toLowerCase() === low);
+      if (ch?.imageUrl) void preloadImage(ch.imageUrl);
+      if (ch?.sparrowUrl) void preloadImage(ch.sparrowUrl);
+      if (ch?.iconUrl) void preloadImage(ch.iconUrl);
+    });
+    const st = stages.find((s) => s.id.toLowerCase() === (chart.stage || song.stageId || '').toLowerCase()) || stages[0];
+    st?.layers?.forEach((l) => {
+      if (l.imageUrl) void preloadImage(l.imageUrl);
+    });
+  }, [characters, chart.gfVersion, chart.player1, chart.player2, chart.stage, song.bfChar, song.dad2Char, song.dadChar, song.gfChar, song.stageId, stages]);
 
   const commitChart = useCallback(
     (nextChart: NormalizedChart, songMetaPatch?: Partial<SongEntry>) => {
@@ -278,10 +325,19 @@ export const ChartEditor: React.FC<ChartEditorProps> = ({
       const dt = Math.min(0.05, (now - last) / 1000);
       last = now;
       const stemMs = audioEngine.getStemTimeMs();
-      const nextCursor =
-        stemMs !== null && (song.instBuffer || song.voicesBuffer)
-          ? stemMs
-          : lastPlayCursor + dt * 1000;
+      const hasStems = Boolean(song.instBuffer || song.voicesBuffer || song.voicesOpponentBuffer);
+      let nextCursor = stemMs !== null && hasStems ? stemMs : lastPlayCursor + dt * 1000;
+
+      if (loopSection) {
+        const secStart = Math.floor(lastPlayCursor / sectionMs) * sectionMs;
+        const secEnd = secStart + sectionMs;
+        if (nextCursor >= secEnd && lastPlayCursor < secEnd + 50) {
+          nextCursor = secStart;
+          if (hasStems) {
+            audioEngine.startStems(song.instBuffer, song.voicesBuffer, secStart, 1, song.voicesOpponentBuffer);
+          }
+        }
+      }
 
       for (const n of chart.notes) {
         if (n.strumTime > lastPlayCursor && n.strumTime <= nextCursor) {
@@ -293,7 +349,7 @@ export const ChartEditor: React.FC<ChartEditorProps> = ({
               audioEngine.playHitsound(n.isPlayer);
             }
           }
-          if (!song.voicesBuffer && nt.hitAction !== 'damage' && nt.hitAction !== 'kill') {
+          if (!song.voicesBuffer && !song.voicesOpponentBuffer && nt.hitAction !== 'damage' && nt.hitAction !== 'kill') {
             const pose = laneSpecs[n.lane % keyCount]?.poseIdx ?? (n.lane % 4);
             audioEngine.playVocal(n.isPlayer, pose, n.sustainLength, song.synthPreset || 'bopeebo');
           }
@@ -321,11 +377,14 @@ export const ChartEditor: React.FC<ChartEditorProps> = ({
     isPlaying,
     keyCount,
     laneSpecs,
+    loopSection,
     noteTypeMap,
     onCursorChange,
+    sectionMs,
     song.instBuffer,
     song.synthPreset,
     song.voicesBuffer,
+    song.voicesOpponentBuffer,
   ]);
 
   const buildNoteForBrush = useCallback(
@@ -395,10 +454,10 @@ export const ChartEditor: React.FC<ChartEditorProps> = ({
             audioEngine.playHitsound(isPlayer);
           }
         }
-      } else if ((e.key === 'q' || e.key === 'e') && selectedNoteId) {
+      } else if ((e.key.toLowerCase() === 'q' || e.key.toLowerCase() === 'e') && selectedNoteId) {
         e.preventDefault();
         const stepLen = beatMs / (snap / 4);
-        const delta = e.key === 'e' ? stepLen : -stepLen;
+        const delta = e.key.toLowerCase() === 'e' ? stepLen : -stepLen;
         const nextNotes = chart.notes.map((n) =>
           n.id === selectedNoteId ? { ...n, sustainLength: Math.max(0, n.sustainLength + delta) } : n
         );
@@ -415,6 +474,29 @@ export const ChartEditor: React.FC<ChartEditorProps> = ({
         e.preventDefault();
         if (e.shiftKey) handleRedo();
         else handleUndo();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
+        e.preventDefault();
+        handleRedo();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c') {
+        e.preventDefault();
+        const start = Math.floor(cursorRef.current / sectionMs) * sectionMs;
+        const end = start + sectionMs;
+        const secNotes = chart.notes
+          .filter((n) => n.strumTime >= start && n.strumTime < end)
+          .map((n) => ({ ...n, strumTime: n.strumTime - start }));
+        setClipboardNotes(secNotes);
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v' && clipboardNotes.length > 0) {
+        e.preventDefault();
+        const start = Math.floor(cursorRef.current / sectionMs) * sectionMs;
+        const pasted = clipboardNotes.map((n, i) => ({
+          ...n,
+          id: `paste_${Date.now()}_${i}`,
+          strumTime: start + n.strumTime,
+        }));
+        commitChart({
+          ...chart,
+          notes: [...chart.notes, ...pasted].sort((a, b) => a.strumTime - b.strumTime),
+        });
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -423,6 +505,7 @@ export const ChartEditor: React.FC<ChartEditorProps> = ({
     beatMs,
     buildNoteForBrush,
     chart,
+    clipboardNotes,
     commitChart,
     handleRedo,
     handleUndo,
@@ -430,6 +513,7 @@ export const ChartEditor: React.FC<ChartEditorProps> = ({
     noteTypeBrush,
     onCursorChange,
     onPlaytestFromCursor,
+    sectionMs,
     selectedEventId,
     selectedNoteId,
     snap,
@@ -588,6 +672,23 @@ export const ChartEditor: React.FC<ChartEditorProps> = ({
         ctx.fillText(spec.shortLabel, cx, cy + 0.5);
       }
 
+      if (!n.isPlayer && (n.opponentSinger === 'dad2' || n.opponentSinger === 'both')) {
+        const badge = n.opponentSinger === 'dad2' ? '2' : 'B';
+        const badgeBg = n.opponentSinger === 'dad2' ? '#F59E0B' : '#A855F7';
+        ctx.fillStyle = badgeBg;
+        ctx.strokeStyle = '#09090B';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.arc(cx + noteDrawSize * 0.34, cy - noteDrawSize * 0.34, 7.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#09090B';
+        ctx.font = '900 9px "JetBrains Mono", monospace';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(badge, cx + noteDrawSize * 0.34, cy - noteDrawSize * 0.34 + 0.5);
+      }
+
       if (isSel) {
         ctx.strokeStyle = '#FACC15';
         ctx.lineWidth = 2.5;
@@ -603,42 +704,97 @@ export const ChartEditor: React.FC<ChartEditorProps> = ({
       const cx = gridLeft - colW / 2;
       const cy = playheadY + (ev.time - cursorMs) * pxPerMs;
       const isSel = ev.id === selectedEventId;
-      const isPunchEv = ev.event.toLowerCase().includes('punch');
+      const evLow = ev.event.toLowerCase();
+      const isPunchEv = evLow.includes('punch') || evLow.includes('dodge');
+      const isBarsEv = evLow.includes('bar') || evLow.includes('letterbox');
+      const isCharEv = evLow.includes('change char') || evLow === 'changecharacter' || evLow.includes('swap char');
+      const isStageEv = evLow.includes('change stage') || evLow === 'changestage' || evLow.includes('swap stage');
 
-      ctx.fillStyle = isSel ? '#FBBF24' : isPunchEv ? '#F43F5E' : '#F59E0B';
-      ctx.strokeStyle = isSel ? '#FFFFFF' : '#09090B';
+      ctx.fillStyle = isSel
+        ? '#FBBF24'
+        : isPunchEv
+        ? '#F43F5E'
+        : isCharEv
+        ? '#8B5CF6'
+        : isStageEv
+        ? '#0EA5E9'
+        : isBarsEv
+        ? '#1E293B'
+        : '#F59E0B';
+      ctx.strokeStyle = isSel ? '#FFFFFF' : isBarsEv ? '#CBD5E1' : '#09090B';
       ctx.lineWidth = 2;
       ctx.beginPath();
       ctx.roundRect(cx - 15, cy - 10, 30, 20, 4);
       ctx.fill();
       ctx.stroke();
 
-      ctx.fillStyle = isPunchEv && !isSel ? '#FFFFFF' : '#09090B';
+      ctx.fillStyle = (isPunchEv || isBarsEv || isCharEv || isStageEv) && !isSel ? '#FFFFFF' : '#09090B';
       ctx.font = '800 8px "JetBrains Mono", monospace';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText(ev.event.slice(0, 4).toUpperCase(), cx, cy);
+      ctx.fillText(
+        isPunchEv ? 'DODG' : isCharEv ? 'CHAR' : isStageEv ? 'STG' : isBarsEv ? 'BARS' : ev.event.slice(0, 4).toUpperCase(),
+        cx,
+        cy
+      );
     }
 
-    // Playhead Bar
+    // Hover Ghost Note (shows exact snapped placement before clicking)
+    if (hoverSnap && hoverSnap.timeMs >= visibleStartMs && hoverSnap.timeMs <= visibleEndMs) {
+      const hSpec = laneSpecs[hoverSnap.lane % keyCount] || laneSpecs[0];
+      const hCol = (hoverSnap.isPlayer ? keyCount : 0) + (hoverSnap.lane % keyCount);
+      const hx = gridLeft + hCol * colW + colW / 2;
+      const hy = playheadY + (hoverSnap.timeMs - cursorMs) * pxPerMs;
+      const brushNt = noteTypeMap.get(noteTypeBrush) || noteTypeMap.get('normal')!;
+      ctx.save();
+      ctx.globalAlpha = 0.42;
+      if (brushNt.id !== 'normal') {
+        drawCustomTypeNoteShape(ctx, hx, hy, hSpec.angleRad, noteDrawSize, brushNt, 'CLASSIC', hSpec.isDiamond, 1, false, 0, hSpec.poseIdx);
+      } else {
+        ctx.fillStyle = hSpec.color;
+        ctx.strokeStyle = '#FFFFFF';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(hx, hy, noteDrawSize * 0.42, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    // Playhead Bar with subtle beat glow
+    const beatFrac = ((cursorMs / beatMs) % 1 + 1) % 1;
+    const phPulse = isPlaying ? Math.max(0, 1 - beatFrac * 2.4) : 0;
+    ctx.save();
+    if (phPulse > 0.05) {
+      ctx.shadowColor = '#EC4899';
+      ctx.shadowBlur = 10 * phPulse;
+    }
     ctx.strokeStyle = '#EC4899';
-    ctx.lineWidth = 3;
+    ctx.lineWidth = 3 + phPulse * 1.5;
     ctx.beginPath();
     ctx.moveTo(gridLeft - colW - 10, playheadY);
     ctx.lineTo(gridLeft + colW * totalCols + 10, playheadY);
     ctx.stroke();
+    ctx.restore();
 
     // Column Headers + Lane Labels
-    ctx.fillStyle = 'rgba(13, 14, 23, 0.94)';
+    const oppLabel = (chart.player2 || song.dadChar || 'DAD').toUpperCase();
+    const plyLabel = (chart.player1 || song.bfChar || 'BF').toUpperCase();
+    ctx.fillStyle = 'rgba(13, 14, 23, 0.96)';
     ctx.fillRect(0, 0, W, 38);
     ctx.font = '700 10px "Plus Jakarta Sans", sans-serif';
     ctx.textAlign = 'center';
     ctx.fillStyle = '#F59E0B';
     ctx.fillText('EVT', gridLeft - colW / 2, 16);
-    ctx.fillStyle = '#C084FC';
-    ctx.fillText(`OPP (${chart.player2.toUpperCase()}) · ${keyCount}K`, gridLeft + (colW * keyCount) / 2, 15);
+    ctx.fillStyle = song.dad2Char ? '#FBBF24' : '#C084FC';
+    ctx.fillText(
+      song.dad2Char ? `OPP 1+2 (${oppLabel}+${song.dad2Char.toUpperCase()}) · ${keyCount}K` : `OPP (${oppLabel}) · ${keyCount}K`,
+      gridLeft + (colW * keyCount) / 2,
+      15
+    );
     ctx.fillStyle = '#38BDF8';
-    ctx.fillText(`PLAYER (${chart.player1.toUpperCase()}) · ${keyCount}K`, gridLeft + colW * keyCount + (colW * keyCount) / 2, 15);
+    ctx.fillText(`PLAYER (${plyLabel}) · ${keyCount}K`, gridLeft + colW * keyCount + (colW * keyCount) / 2, 15);
 
     if (settings.showLaneLabels) {
       ctx.font = '700 9px "JetBrains Mono", monospace';
@@ -656,8 +812,11 @@ export const ChartEditor: React.FC<ChartEditorProps> = ({
     chart.player2,
     colW,
     cursorMs,
+    hoverSnap,
+    isPlaying,
     keyCount,
     laneSpecs,
+    noteTypeBrush,
     noteTypeMap,
     pxPerMs,
     selectedEventId,
@@ -666,9 +825,224 @@ export const ChartEditor: React.FC<ChartEditorProps> = ({
     settings.showLaneLabels,
     showWaveform,
     snap,
+    song.bfChar,
+    song.dad2Char,
+    song.dadChar,
     totalCols,
     waveformBuckets,
     zoom,
+  ]);
+
+  // Live Interactive Character Preview synced to cursorMs, notes, Dual Opponents & Change Character/Stage events
+  useEffect(() => {
+    if (!showCharPreview) return;
+    const pc = charPreviewCanvasRef.current;
+    if (!pc) return;
+    const ctx = pc.getContext('2d');
+    if (!ctx) return;
+
+    const findChar = (id: string | undefined, fallbackIdx: number): CharacterConfig | undefined => {
+      if (!id) return characters[fallbackIdx] || characters[0];
+      const low = id.toLowerCase();
+      return (
+        characters.find((c) => c.id.toLowerCase() === low) ||
+        characters.find((c) => c.name.toLowerCase() === low) ||
+        characters[fallbackIdx] ||
+        characters[0]
+      );
+    };
+
+    let activeBf = findChar(chart.player1 || song.bfChar, 0);
+    let activeDad = findChar(chart.player2 || song.dadChar, 1);
+    let activeDad2: CharacterConfig | null = song.dad2Char ? findChar(song.dad2Char, 1) || null : null;
+    const activeGf = findChar(chart.gfVersion || song.gfChar, 2);
+    let activeStage =
+      stages.find((s) => s.id.toLowerCase() === (chart.stage || song.stageId || '').toLowerCase()) || stages[0];
+
+    // Apply Change Character / Change Stage events up to cursorMs
+    const sortedEvents = [...chart.events].sort((a, b) => a.time - b.time);
+    for (const ev of sortedEvents) {
+      if (ev.time > cursorMs) break;
+      const evLow = ev.event.toLowerCase();
+      if (evLow === 'change character' || evLow === 'changecharacter' || evLow === 'swap character') {
+        const slotHint = ev.value1.trim().toLowerCase();
+        const nextC = findChar(ev.value2.trim(), -1);
+        if (!nextC) continue;
+        if (slotHint === 'bf' || slotHint === 'boyfriend' || slotHint === '0' || slotHint === 'player') {
+          activeBf = nextC;
+        } else if (slotHint === 'dad2' || slotHint === 'opponent2' || slotHint === 'opp2' || slotHint === '3') {
+          activeDad2 = nextC;
+        } else if (slotHint === 'dad' || slotHint === '1' || slotHint === 'opponent') {
+          activeDad = nextC;
+        }
+      } else if (evLow === 'change stage' || evLow === 'changestage' || evLow === 'swap stage') {
+        const sHint = (ev.value1 || ev.value2).trim().toLowerCase();
+        const nextSt = stages.find((st) => st.id.toLowerCase() === sHint || st.name.toLowerCase() === sHint);
+        if (nextSt) activeStage = nextSt;
+      }
+    }
+
+    const poseFromLane = (lane: number, alt?: boolean): CharacterPose => {
+      const pIdx = laneSpecs[lane % keyCount]?.poseIdx ?? (lane % 4);
+      const base: CharacterPose = pIdx === 0 ? 'singLEFT' : pIdx === 1 ? 'singDOWN' : pIdx === 2 ? 'singUP' : 'singRIGHT';
+      return alt ? `${base}-alt` : base;
+    };
+
+    const beatFrac = ((cursorMs / beatMs) % 1 + 1) % 1;
+    const beatNum = Math.floor(cursorMs / beatMs);
+    const dancePose: CharacterPose = beatNum % 2 === 0 ? 'danceLeft' : 'danceRight';
+    const beatBounce = Math.pow(Math.max(0, 1 - beatFrac * 2.2), 2);
+    const singWindowMs = 360;
+
+    let bfPose: CharacterPose = activeBf?.hasDanceLeftRight ? dancePose : 'idle';
+    let bfProg = beatFrac;
+    let bfHold = false;
+    let dadPose: CharacterPose = activeDad?.hasDanceLeftRight ? dancePose : 'idle';
+    let dadProg = beatFrac;
+    let dadHold = false;
+    let dad2Pose: CharacterPose = activeDad2?.hasDanceLeftRight ? dancePose : 'idle';
+    let dad2Prog = beatFrac;
+    let dad2Hold = false;
+    const gfPose: CharacterPose = activeGf?.hasDanceLeftRight ? dancePose : 'idle';
+
+    let latestBf = -Infinity;
+    let latestDad = -Infinity;
+    let latestDad2 = -Infinity;
+
+    for (const n of chart.notes) {
+      if (n.strumTime > cursorMs) continue;
+      const inHit = cursorMs - n.strumTime <= singWindowMs;
+      const inHold = n.sustainLength > 40 && cursorMs <= n.strumTime + n.sustainLength;
+      if (!inHit && !inHold) continue;
+      if (n.isPlayer) {
+        if (n.strumTime >= latestBf) {
+          latestBf = n.strumTime;
+          bfPose = poseFromLane(n.lane, n.altAnim);
+          bfProg = Math.max(0, Math.min(0.95, (cursorMs - n.strumTime) / singWindowMs));
+          bfHold = inHold;
+        }
+      } else {
+        let hit1 = true;
+        let hit2 = false;
+        if (activeDad2) {
+          if (n.opponentSinger === 'both') {
+            hit1 = true;
+            hit2 = true;
+          } else if (n.opponentSinger === 'dad2') {
+            hit1 = false;
+            hit2 = true;
+          } else if (n.opponentSinger === 'dad1') {
+            hit1 = true;
+            hit2 = false;
+          } else {
+            const syncMode = song.dad2SyncMode || 'alternate';
+            if (syncMode === 'both') {
+              hit1 = true;
+              hit2 = true;
+            } else if (syncMode === 'tagged') {
+              hit1 = true;
+              hit2 = false;
+            } else {
+              const phraseMs = Math.max(400, beatMs * 4);
+              const second = Math.floor(n.strumTime / phraseMs) % 2 === 1;
+              hit1 = !second;
+              hit2 = second;
+            }
+          }
+        }
+        if (hit1 && n.strumTime >= latestDad) {
+          latestDad = n.strumTime;
+          dadPose = poseFromLane(n.lane, n.altAnim);
+          dadProg = Math.max(0, Math.min(0.95, (cursorMs - n.strumTime) / singWindowMs));
+          dadHold = inHold;
+        }
+        if (hit2 && activeDad2 && n.strumTime >= latestDad2) {
+          latestDad2 = n.strumTime;
+          dad2Pose = poseFromLane(n.lane, n.altAnim);
+          dad2Prog = Math.max(0, Math.min(0.95, (cursorMs - n.strumTime) / singWindowMs));
+          dad2Hold = inHold;
+        }
+      }
+    }
+
+    const PW = pc.width;
+    const PH = pc.height;
+    ctx.clearRect(0, 0, PW, PH);
+    const bgGrad = ctx.createLinearGradient(0, 0, 0, PH);
+    bgGrad.addColorStop(0, '#0f1224');
+    bgGrad.addColorStop(1, '#070811');
+    ctx.fillStyle = bgGrad;
+    ctx.fillRect(0, 0, PW, PH);
+
+    ctx.save();
+    if (previewFocus === 'all') {
+      const s = PW / 1280;
+      ctx.scale(s * 0.92, s * 0.92);
+      ctx.translate(56, 12);
+      if (activeStage) {
+        drawStageLayers(ctx, activeStage, 0, 0, beatBounce, cursorMs / 1000, true);
+      }
+      if (activeGf && activeStage && !activeStage.hideGirlfriend) {
+        drawCharacter(ctx, activeGf, activeStage.gfPos.x, activeStage.gfPos.y, gfPose, beatBounce, 0, 0, beatFrac, false);
+      }
+      if (activeDad2 && activeStage) {
+        drawCharacter(ctx, activeDad2, activeStage.dadPos.x - 165, activeStage.dadPos.y - 16, dad2Pose, beatBounce, 0, 0, dad2Prog, false, undefined, cursorMs / 1000, dad2Hold, 0.2);
+      }
+      if (activeDad && activeStage) {
+        drawCharacter(ctx, activeDad, activeDad2 ? activeStage.dadPos.x + 32 : activeStage.dadPos.x, activeStage.dadPos.y, dadPose, beatBounce, 0, 0, dadProg, false, undefined, cursorMs / 1000, dadHold, 0.2);
+      }
+      if (activeBf && activeStage) {
+        drawCharacter(ctx, activeBf, activeStage.bfPos.x, activeStage.bfPos.y, bfPose, beatBounce, 0, 0, bfProg, true, undefined, cursorMs / 1000, bfHold, 0.2);
+      }
+    } else {
+      const target =
+        previewFocus === 'bf'
+          ? { char: activeBf, pose: bfPose, prog: bfProg, hold: bfHold, isPlayer: true }
+          : previewFocus === 'dad2' && activeDad2
+          ? { char: activeDad2, pose: dad2Pose, prog: dad2Prog, hold: dad2Hold, isPlayer: false }
+          : { char: activeDad, pose: dadPose, prog: dadProg, hold: dadHold, isPlayer: false };
+      ctx.scale(0.55, 0.55);
+      if (target.char) {
+        drawCharacter(
+          ctx,
+          target.char,
+          PW / 2 / 0.55,
+          PH / 0.55 - 24,
+          target.pose,
+          beatBounce,
+          0,
+          0,
+          target.prog,
+          target.isPlayer,
+          undefined,
+          cursorMs / 1000,
+          target.hold,
+          0.2
+        );
+      }
+    }
+    ctx.restore();
+  }, [
+    beatMs,
+    characters,
+    chart.events,
+    chart.gfVersion,
+    chart.notes,
+    chart.player1,
+    chart.player2,
+    chart.stage,
+    cursorMs,
+    keyCount,
+    laneSpecs,
+    previewFocus,
+    showCharPreview,
+    song.bfChar,
+    song.dad2Char,
+    song.dad2SyncMode,
+    song.dadChar,
+    song.gfChar,
+    song.stageId,
+    stages,
   ]);
 
   // Render Song Density Minimap Strip
@@ -722,6 +1096,7 @@ export const ChartEditor: React.FC<ChartEditorProps> = ({
   }, [chart.events, chart.notes, cursorMs, songTimelineMaxMs]);
 
   const handleCanvasMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (e.button !== 0) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
     const rect = canvas.getBoundingClientRect();
@@ -767,28 +1142,86 @@ export const ChartEditor: React.FC<ChartEditorProps> = ({
   };
 
   const handleCanvasMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    const drag = dragSustainRef.current;
-    if (!drag) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
     const rect = canvas.getBoundingClientRect();
+    const scaleX = canvas.width / rect.width;
     const scaleY = canvas.height / rect.height;
+    const x = (e.clientX - rect.left) * scaleX;
     const y = (e.clientY - rect.top) * scaleY;
     const rawMs = cursorMs + (y - playheadY) / pxPerMs;
     const stepMs = beatMs / (snap / 4);
-    const snappedEndMs = Math.max(drag.anchorMs, Math.round(rawMs / stepMs) * stepMs);
-    const nextLen = Math.max(0, snappedEndMs - drag.anchorMs);
-    if (nextLen >= stepMs * 0.5) drag.didDrag = true;
-    if (drag.didDrag) {
-      onUpdateChart({
-        ...chart,
-        notes: chart.notes.map((n) => (n.id === drag.noteId ? { ...n, sustainLength: nextLen } : n)),
+
+    const drag = dragSustainRef.current;
+    if (drag) {
+      const snappedEndMs = Math.max(drag.anchorMs, Math.round(rawMs / stepMs) * stepMs);
+      const nextLen = Math.max(0, snappedEndMs - drag.anchorMs);
+      if (nextLen >= stepMs * 0.5) drag.didDrag = true;
+      if (drag.didDrag) {
+        const latest = chartRef.current;
+        onUpdateChart({
+          ...latest,
+          notes: latest.notes.map((n) => (n.id === drag.noteId ? { ...n, sustainLength: nextLen } : n)),
+        });
+      }
+      setHoverSnap(null);
+      return;
+    }
+
+    const colIdx = Math.floor((x - gridLeft) / colW);
+    if (rawMs >= 0 && colIdx >= 0 && colIdx < totalCols) {
+      const snappedMs = Math.max(0, Math.round(rawMs / stepMs) * stepMs);
+      setHoverSnap({
+        timeMs: snappedMs,
+        lane: colIdx % keyCount,
+        isPlayer: colIdx >= keyCount,
       });
+    } else {
+      setHoverSnap(null);
     }
   };
 
   const handleCanvasMouseUp = () => {
     dragSustainRef.current = null;
+  };
+
+  const handleCanvasContextMenu = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    e.preventDefault();
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    const scaleX = canvas.width / rect.width;
+    const scaleY = canvas.height / rect.height;
+    const x = (e.clientX - rect.left) * scaleX;
+    const y = (e.clientY - rect.top) * scaleY;
+    const rawMs = cursorMs + (y - playheadY) / pxPerMs;
+    if (rawMs < 0) return;
+
+    if (x >= gridLeft - colW && x < gridLeft) {
+      const hitEv = chart.events.find((ev) => Math.abs(ev.time - rawMs) < 16 / pxPerMs);
+      if (hitEv) {
+        commitChart({ ...chart, events: chart.events.filter((ev) => ev.id !== hitEv.id) });
+        if (selectedEventId === hitEv.id) setSelectedEventId(null);
+        audioEngine.playUICancel();
+      }
+      return;
+    }
+
+    const colIdx = Math.floor((x - gridLeft) / colW);
+    if (colIdx < 0 || colIdx >= totalCols) return;
+    const isPlayer = colIdx >= keyCount;
+    const lane = colIdx % keyCount;
+    const existing = chart.notes.find(
+      (n) =>
+        n.isPlayer === isPlayer &&
+        n.lane % keyCount === lane &&
+        Math.abs(n.strumTime - rawMs) < 18 / pxPerMs
+    );
+    if (existing) {
+      commitChart({ ...chart, notes: chart.notes.filter((n) => n.id !== existing.id) });
+      if (selectedNoteId === existing.id) setSelectedNoteId(null);
+      audioEngine.playUICancel();
+    }
   };
 
   const handleCanvasClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
@@ -853,11 +1286,11 @@ export const ChartEditor: React.FC<ChartEditorProps> = ({
 
     if (existing) {
       if (e.altKey || e.shiftKey) {
-        setSelectedNoteId(existing.id);
-        setSelectedEventId(null);
-      } else {
         commitChart({ ...chart, notes: chart.notes.filter((n) => n.id !== existing.id) });
         if (selectedNoteId === existing.id) setSelectedNoteId(null);
+      } else {
+        setSelectedNoteId(existing.id);
+        setSelectedEventId(null);
       }
     }
   };
@@ -1131,7 +1564,7 @@ export const ChartEditor: React.FC<ChartEditorProps> = ({
       {/* Left: Transport + Grid Canvas */}
       <div className="lg:col-span-8 flex flex-col bg-[#0A0B12] border-r border-white/10 overflow-hidden">
         {/* Toolbar */}
-        <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 bg-slate-950/90 border-b border-white/10">
+        <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 bg-[#090b16]/95 backdrop-blur-md border-b border-white/[0.08]">
           <div className="flex items-center gap-2">
             <button
               type="button"
@@ -1241,6 +1674,16 @@ export const ChartEditor: React.FC<ChartEditorProps> = ({
             </button>
             <button
               type="button"
+              onClick={() => setLoopSection((l) => !l)}
+              className={`px-2.5 py-1 rounded border text-xs font-semibold whitespace-nowrap ${
+                loopSection ? 'border-amber-400 text-amber-300 bg-amber-500/15' : 'border-white/15 text-slate-400'
+              }`}
+              title="Loop the current 4-beat section while playing"
+            >
+              Loop Sec: {loopSection ? 'ON' : 'OFF'}
+            </button>
+            <button
+              type="button"
               onClick={handleUndo}
               disabled={undoStack.length === 0}
               className="px-2 py-1 rounded bg-white/5 hover:bg-white/10 disabled:opacity-40"
@@ -1279,14 +1722,18 @@ export const ChartEditor: React.FC<ChartEditorProps> = ({
             onMouseDown={handleCanvasMouseDown}
             onMouseMove={handleCanvasMouseMove}
             onMouseUp={handleCanvasMouseUp}
-            onMouseLeave={handleCanvasMouseUp}
+            onMouseLeave={() => {
+              handleCanvasMouseUp();
+              setHoverSnap(null);
+            }}
             onClick={handleCanvasClick}
+            onContextMenu={handleCanvasContextMenu}
             className="h-full max-h-full w-auto rounded-xl border border-white/10 cursor-crosshair shadow-xl"
           />
         </div>
 
         {/* Song Density Minimap + Bottom Scrub Bar */}
-        <div className="px-5 py-2.5 bg-slate-950/90 border-t border-white/10 space-y-2 text-xs font-mono-tabular">
+        <div className="px-5 py-2.5 bg-[#090b16]/95 border-t border-white/[0.08] space-y-2 text-xs font-mono-tabular">
           <canvas
             ref={minimapCanvasRef}
             width={720}
@@ -1302,25 +1749,74 @@ export const ChartEditor: React.FC<ChartEditorProps> = ({
           <div className="flex items-center justify-between gap-4">
             <span className="whitespace-nowrap">
               Sec {curSection} · {keyCount}K · {(cursorMs / 1000).toFixed(2)}s
+              {hoverSnap ? ` · Snap ${(hoverSnap.timeMs / 1000).toFixed(2)}s` : ''}
             </span>
             <input
               type="range"
               min={0}
               max={songTimelineMaxMs}
               step={10}
-              value={cursorMs}
+              value={Math.min(cursorMs, songTimelineMaxMs)}
               onChange={(e) => onCursorChange(Number(e.target.value))}
               className="flex-1 accent-pink-500"
             />
             <span className="text-slate-400 hidden sm:inline">
-              Click+Drag Down: Paint Sustain · 1-{keyCount}: Place @ Cursor · Shift+Click: Select
+              Click: Place/Select · Drag: Sustain · Right-Click/Del: Delete · Ctrl+Z/Y: Undo/Redo · Ctrl+C/V: Section
             </span>
           </div>
         </div>
       </div>
 
       {/* Right: Song Metadata, Note/Event Inspector, Section Ops, Export */}
-      <div className="lg:col-span-4 overflow-y-auto p-5 space-y-5 bg-[#10111D]">
+      <div className="lg:col-span-4 overflow-y-auto p-5 space-y-4 bg-[#0d0f1d]">
+        {/* Live Interactive Character Preview */}
+        <div className="rounded-xl bg-[#070812] border border-white/10 overflow-hidden shadow-lg">
+          <div className="px-3 py-2 bg-white/[0.03] border-b border-white/[0.07] flex items-center justify-between gap-2">
+            <span className="font-display text-xs font-extrabold uppercase tracking-wider text-cyan-300">
+              Live Character Preview
+            </span>
+            <div className="flex items-center gap-1">
+              {showCharPreview &&
+                (['all', 'dad', ...(song.dad2Char ? (['dad2'] as const) : []), 'bf'] as const).map((f) => (
+                  <button
+                    key={f}
+                    type="button"
+                    onClick={() => setPreviewFocus(f)}
+                    className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase transition-colors ${
+                      previewFocus === f
+                        ? 'bg-cyan-400 text-slate-950'
+                        : 'bg-white/5 text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    {f === 'dad2' ? 'Opp 2' : f === 'dad' ? 'Opp' : f}
+                  </button>
+                ))}
+              <button
+                type="button"
+                onClick={() => setShowCharPreview((v) => !v)}
+                className="px-2 py-0.5 rounded bg-white/10 hover:bg-white/15 text-[10px] font-bold text-slate-200 ml-1"
+              >
+                {showCharPreview ? 'Hide' : 'Show'}
+              </button>
+            </div>
+          </div>
+          {showCharPreview && (
+            <div className="relative">
+              <canvas
+                ref={charPreviewCanvasRef}
+                width={420}
+                height={186}
+                className="w-full h-[168px] block object-cover"
+              />
+              <div className="px-2.5 py-1 bg-black/60 border-t border-white/[0.06] flex items-center justify-between text-[10px] text-slate-400 font-mono-tabular">
+                <span>
+                  {song.dad2Char ? '2v1 Duel' : '1v1'} · Sec {curSection}
+                </span>
+                <span>Reacts live to notes &amp; swaps</span>
+              </div>
+            </div>
+          )}
+        </div>
         {selectedNote ? (
           <div className="p-4 rounded-xl bg-cyan-500/10 border border-cyan-400/30 space-y-3">
             <div className="flex items-center justify-between">
@@ -1353,6 +1849,47 @@ export const ChartEditor: React.FC<ChartEditorProps> = ({
                 ))}
               </select>
             </label>
+            {!selectedNote.isPlayer && (
+              <div className="space-y-1">
+                <span className="text-xs text-slate-300 block">Opponent Singer (Dual Mode)</span>
+                <div className="grid grid-cols-3 gap-1.5 text-[11px]">
+                  {([
+                    { id: 'dad1', label: 'Opp 1' },
+                    { id: 'dad2', label: 'Opp 2' },
+                    { id: 'both', label: 'Both' },
+                  ] as const).map((opt) => {
+                    const active = (selectedNote.opponentSinger || 'dad1') === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() =>
+                          commitChart({
+                            ...chart,
+                            notes: chart.notes.map((n) =>
+                              n.id === selectedNote.id
+                                ? { ...n, opponentSinger: opt.id === 'dad1' ? undefined : opt.id }
+                                : n
+                            ),
+                          })
+                        }
+                        className={`py-1.5 rounded-lg font-bold border transition-colors ${
+                          active
+                            ? opt.id === 'dad2'
+                              ? 'bg-amber-400 text-slate-950 border-amber-300'
+                              : opt.id === 'both'
+                              ? 'bg-purple-500 text-white border-purple-300'
+                              : 'bg-cyan-400 text-slate-950 border-cyan-300'
+                            : 'bg-white/5 text-slate-300 border-white/10 hover:bg-white/10'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
             <label className="block text-xs text-slate-300">
               Sustain Length:{' '}
               <span className="font-mono-tabular font-bold">{Math.round(selectedNote.sustainLength)} ms</span> (or Q / E)
@@ -1413,45 +1950,142 @@ export const ChartEditor: React.FC<ChartEditorProps> = ({
                   .filter(Boolean)
                   .map((t) => (
                     <option key={t} value={t}>
-                      {t}
+                      {formatEventLabel(t)}
                     </option>
                   ))}
               </select>
             </label>
-            <div className="grid grid-cols-2 gap-2">
+            {selectedEvent.event === 'Change Character' ? (
+              <div className="grid grid-cols-2 gap-2">
+                <label className="block text-xs text-slate-300">
+                  Character Slot
+                  <select
+                    value={selectedEvent.value1 || 'dad'}
+                    onChange={(e) => {
+                      const v = e.target.value;
+                      commitChart({
+                        ...chart,
+                        events: chart.events.map((ev) => (ev.id === selectedEvent.id ? { ...ev, value1: v } : ev)),
+                      });
+                    }}
+                    className="w-full mt-1 bg-slate-900 border border-white/15 rounded-lg px-2 py-1.5 text-xs text-white"
+                  >
+                    <option value="dad">Opponent (Dad)</option>
+                    <option value="dad2">Opponent 2 (Dual)</option>
+                    <option value="bf">Player (BF)</option>
+                    <option value="gf">Girlfriend (GF)</option>
+                  </select>
+                </label>
+                <label className="block text-xs text-slate-300">
+                  New Character
+                  <select
+                    value={selectedEvent.value2}
+                    onChange={(e) => {
+                      const v = e.target.value;
+                      commitChart({
+                        ...chart,
+                        events: chart.events.map((ev) => (ev.id === selectedEvent.id ? { ...ev, value2: v } : ev)),
+                      });
+                    }}
+                    className="w-full mt-1 bg-slate-900 border border-white/15 rounded-lg px-2 py-1.5 text-xs text-white"
+                  >
+                    <option value="">Pick character...</option>
+                    {characters.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.name} ({c.id})
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+            ) : selectedEvent.event === 'Change Stage' ? (
               <label className="block text-xs text-slate-300">
-                Value 1
-                <input
-                  type="text"
+                Target Stage
+                <select
                   value={selectedEvent.value1}
                   onChange={(e) => {
                     const v = e.target.value;
                     commitChart({
                       ...chart,
-                      events: chart.events.map((ev) => (ev.id === selectedEvent.id ? { ...ev, value1: v } : ev)),
+                      events: chart.events.map((ev) => (ev.id === selectedEvent.id ? { ...ev, value1: v, value2: '' } : ev)),
                     });
                   }}
-                  placeholder="bf / dad / 0.05"
-                  className="w-full mt-1 bg-slate-900 border border-white/15 rounded-lg px-2.5 py-1.5 text-xs text-white"
-                />
+                  className="w-full mt-1 bg-slate-900 border border-white/15 rounded-lg px-2 py-1.5 text-xs text-white"
+                >
+                  <option value="">Pick stage...</option>
+                  {stages.map((st) => (
+                    <option key={st.id} value={st.id}>
+                      {st.name} ({st.id})
+                    </option>
+                  ))}
+                </select>
               </label>
-              <label className="block text-xs text-slate-300">
-                Value 2
-                <input
-                  type="text"
-                  value={selectedEvent.value2}
-                  onChange={(e) => {
-                    const v = e.target.value;
-                    commitChart({
-                      ...chart,
-                      events: chart.events.map((ev) => (ev.id === selectedEvent.id ? { ...ev, value2: v } : ev)),
-                    });
-                  }}
-                  placeholder="optional"
-                  className="w-full mt-1 bg-slate-900 border border-white/15 rounded-lg px-2.5 py-1.5 text-xs text-white"
-                />
-              </label>
-            </div>
+            ) : (
+              <div className="grid grid-cols-2 gap-2">
+                <label className="block text-xs text-slate-300">
+                  {selectedEvent.event === 'Punch'
+                    ? 'Value 1 (Count)'
+                    : selectedEvent.event === 'Black Bars'
+                    ? 'Value 1 (Size 0–1)'
+                    : 'Value 1'}
+                  <input
+                    type="text"
+                    value={selectedEvent.value1}
+                    onChange={(e) => {
+                      const v = e.target.value;
+                      commitChart({
+                        ...chart,
+                        events: chart.events.map((ev) => (ev.id === selectedEvent.id ? { ...ev, value1: v } : ev)),
+                      });
+                    }}
+                    placeholder={
+                      selectedEvent.event === 'Punch'
+                        ? 'e.g. 1 or 3'
+                        : selectedEvent.event === 'Black Bars'
+                        ? '0.85 = on, 0 = off'
+                        : 'bf / dad / 0.05'
+                    }
+                    className="w-full mt-1 bg-slate-900 border border-white/15 rounded-lg px-2.5 py-1.5 text-xs text-white"
+                  />
+                </label>
+                <label className="block text-xs text-slate-300">
+                  {selectedEvent.event === 'Punch'
+                    ? 'Value 2 (Beat Gap)'
+                    : selectedEvent.event === 'Black Bars'
+                    ? 'Value 2 (Fade Sec)'
+                    : 'Value 2'}
+                  <input
+                    type="text"
+                    value={selectedEvent.value2}
+                    onChange={(e) => {
+                      const v = e.target.value;
+                      commitChart({
+                        ...chart,
+                        events: chart.events.map((ev) => (ev.id === selectedEvent.id ? { ...ev, value2: v } : ev)),
+                      });
+                    }}
+                    placeholder={
+                      selectedEvent.event === 'Punch'
+                        ? 'e.g. 1'
+                        : selectedEvent.event === 'Black Bars'
+                        ? 'e.g. 0.45'
+                        : 'optional'
+                    }
+                    className="w-full mt-1 bg-slate-900 border border-white/15 rounded-lg px-2.5 py-1.5 text-xs text-white"
+                  />
+                </label>
+              </div>
+            )}
+            {selectedEvent.event === 'Punch' && (
+              <div className="text-[11px] text-rose-200/90 bg-rose-500/10 border border-rose-400/25 rounded-lg px-2.5 py-1.5">
+                Player must press <span className="font-bold text-white">SPACE</span> (or tap <span className="font-bold text-white">DODGE</span> on mobile) when warned!
+              </div>
+            )}
+            {selectedEvent.event === 'Black Bars' && (
+              <div className="text-[11px] text-slate-300 bg-white/5 border border-white/15 rounded-lg px-2.5 py-1.5">
+                Value 1: <span className="font-bold text-white">0.85</span> shows black bars, <span className="font-bold text-white">0</span> hides them smoothly.
+              </div>
+            )}
           </div>
         ) : (
           <div className="p-3.5 rounded-xl bg-white/5 border border-white/10 text-xs text-slate-400">
@@ -1496,10 +2130,38 @@ export const ChartEditor: React.FC<ChartEditorProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => addQuickEvent('Punch', '3', '1')}
+              onClick={() => addQuickEvent('Punch', '1', '1')}
               className="py-1.5 px-2 rounded bg-rose-500/20 hover:bg-rose-500/35 text-rose-200 font-bold whitespace-nowrap"
             >
-              Punch
+              Dodge (Space)
+            </button>
+            <button
+              type="button"
+              onClick={() => addQuickEvent('Black Bars', '0.85', '0.45')}
+              className="py-1.5 px-2 rounded bg-slate-800 hover:bg-slate-700 border border-white/20 text-white font-bold whitespace-nowrap"
+            >
+              Black Bars
+            </button>
+            <button
+              type="button"
+              onClick={() => addQuickEvent('Black Bars', '0', '0.45')}
+              className="py-1.5 px-2 rounded bg-white/10 hover:bg-white/20 text-slate-200 font-bold whitespace-nowrap"
+            >
+              Hide Bars
+            </button>
+            <button
+              type="button"
+              onClick={() => addQuickEvent('Change Character', 'dad', characters[0]?.id || 'dad')}
+              className="py-1.5 px-2 rounded bg-violet-500/20 hover:bg-violet-500/35 border border-violet-400/30 text-violet-200 font-bold whitespace-nowrap"
+            >
+              Change Char
+            </button>
+            <button
+              type="button"
+              onClick={() => addQuickEvent('Change Stage', stages[0]?.id || 'stage')}
+              className="py-1.5 px-2 rounded bg-sky-500/20 hover:bg-sky-500/35 border border-sky-400/30 text-sky-200 font-bold whitespace-nowrap"
+            >
+              Change Stage
             </button>
           </div>
         </div>
@@ -1522,6 +2184,60 @@ export const ChartEditor: React.FC<ChartEditorProps> = ({
             <div className="text-sm font-extrabold text-amber-300">{chartStats.peakNps}</div>
             <div className="text-[10px] text-slate-400 uppercase">Peak NPS</div>
           </div>
+        </div>
+
+        {/* Dual Opponent Mode (2 Opponents vs 1 Player) */}
+        <div className="p-4 rounded-xl bg-amber-500/[0.06] border border-amber-400/25 space-y-2.5 text-xs">
+          <div className="flex items-center justify-between">
+            <span className="font-bold uppercase tracking-wider text-amber-300">
+              2 Opponents vs 1 Player
+            </span>
+            <span className="text-[10px] font-bold text-slate-400">
+              {song.dad2Char ? 'DUAL ON' : '1v1'}
+            </span>
+          </div>
+          <select
+            value={song.dad2Char || ''}
+            onChange={(e) =>
+              onUpdateChart(chart, {
+                dad2Char: e.target.value || undefined,
+                dad2SyncMode: song.dad2SyncMode || 'alternate',
+              })
+            }
+            className="w-full bg-slate-900 border border-white/15 rounded-lg px-2.5 py-1.5 text-white"
+          >
+            <option value="">Off (1 Opponent vs 1 Player)</option>
+            {characters.map((c) => (
+              <option key={c.id} value={c.id}>
+                Opp 2: {c.name} ({c.id})
+              </option>
+            ))}
+          </select>
+          {song.dad2Char && (
+            <div className="grid grid-cols-3 gap-1.5 text-[11px]">
+              {([
+                { id: 'alternate', label: 'Alternate' },
+                { id: 'both', label: 'Both Sing' },
+                { id: 'tagged', label: 'Per-Note' },
+              ] as const).map((m) => {
+                const active = (song.dad2SyncMode || 'alternate') === m.id;
+                return (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => onUpdateChart(chart, { dad2SyncMode: m.id })}
+                    className={`py-1.5 rounded-lg font-bold border transition-colors ${
+                      active
+                        ? 'bg-amber-400 text-slate-950 border-amber-300'
+                        : 'bg-white/5 text-slate-300 border-white/10 hover:bg-white/10'
+                    }`}
+                  >
+                    {m.label}
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </div>
 
         {/* Section Tools & Pattern Generator */}

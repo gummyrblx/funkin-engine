@@ -21,6 +21,7 @@ import {
   parseModchartFromScriptsAndEvents,
   parseModchartJson,
 } from '../../engine/modcharts';
+import { applyModchartPostFx, applyModchartScreenTransform } from '../../engine/modchartFx';
 import {
   drawArrowShape,
   drawCharacter,
@@ -60,7 +61,7 @@ interface ModchartEditorProps {
   onPlaytestFromCursor: (ms: number) => void;
 }
 
-type ModCategory = 'all' | 'screen' | 'strum' | 'note' | 'hud';
+type ModCategory = 'all' | 'screen' | 'postfx' | 'strum' | 'note' | 'hud';
 
 const MODIFIER_TYPES: {
   id: ModchartModifierType;
@@ -72,18 +73,58 @@ const MODIFIER_TYPES: {
   defaultSpeed: number;
   color: string;
 }[] = [
-  // Screen & Camera FX
+  // Screen & Camera Transform FX (15)
   { id: 'screenRotate', label: 'Screen Rotate', category: 'screen', defaultAmp: 12, maxAmp: 90, stepAmp: 1, defaultSpeed: 1, color: '#38BDF8' },
   { id: 'screenRoll', label: 'Screen 360° Roll', category: 'screen', defaultAmp: 45, maxAmp: 360, stepAmp: 5, defaultSpeed: 1, color: '#0EA5E9' },
   { id: 'screenZoomPulse', label: 'Screen Zoom Pulse', category: 'screen', defaultAmp: 10, maxAmp: 40, stepAmp: 1, defaultSpeed: 1, color: '#6366F1' },
+  { id: 'screenShearX', label: 'Screen Skew X', category: 'screen', defaultAmp: 14, maxAmp: 45, stepAmp: 1, defaultSpeed: 1, color: '#60A5FA' },
+  { id: 'screenShearY', label: 'Screen Skew Y', category: 'screen', defaultAmp: 12, maxAmp: 45, stepAmp: 1, defaultSpeed: 1, color: '#818CF8' },
+  { id: 'screenMirrorX', label: 'Screen Mirror X Flip', category: 'screen', defaultAmp: 1, maxAmp: 1, stepAmp: 0.05, defaultSpeed: 0.5, color: '#38BDF8' },
+  { id: 'screenMirrorY', label: 'Screen Mirror Y Flip', category: 'screen', defaultAmp: 1, maxAmp: 1, stepAmp: 0.05, defaultSpeed: 0.5, color: '#0EA5E9' },
+  { id: 'screenBreath', label: 'Screen Breath', category: 'screen', defaultAmp: 10, maxAmp: 35, stepAmp: 1, defaultSpeed: 0.5, color: '#93C5FD' },
+  { id: 'screenDriftX', label: 'Screen Drift X', category: 'screen', defaultAmp: 42, maxAmp: 180, stepAmp: 2, defaultSpeed: 0.75, color: '#7DD3FC' },
+  { id: 'screenDriftY', label: 'Screen Drift Y', category: 'screen', defaultAmp: 28, maxAmp: 140, stepAmp: 2, defaultSpeed: 0.75, color: '#BAE6FD' },
+  { id: 'screenQuake', label: 'Screen Quake', category: 'screen', defaultAmp: 18, maxAmp: 60, stepAmp: 1, defaultSpeed: 2, color: '#F43F5E' },
+  { id: 'screenSquash', label: 'Screen Squash/Stretch', category: 'screen', defaultAmp: 12, maxAmp: 35, stepAmp: 1, defaultSpeed: 1, color: '#FB7185' },
+  { id: 'screenWarpZoom', label: 'Screen Warp Zoom', category: 'screen', defaultAmp: 14, maxAmp: 45, stepAmp: 1, defaultSpeed: 0.75, color: '#8B5CF6' },
   { id: 'camRotate', label: 'Stage Cam Rotate', category: 'screen', defaultAmp: 10, maxAmp: 60, stepAmp: 1, defaultSpeed: 1, color: '#818CF8' },
   { id: 'camShake', label: 'Camera Shake', category: 'screen', defaultAmp: 10, maxAmp: 50, stepAmp: 0.5, defaultSpeed: 2, color: '#FB7185' },
 
-  // Strumline Movement FX
+  // Post-Processing & Visual Screen FX (22)
+  { id: 'chromaticSplit', label: 'RGB Chromatic Split', category: 'postfx', defaultAmp: 10, maxAmp: 32, stepAmp: 0.5, defaultSpeed: 1, color: '#F43F5E' },
+  { id: 'glitchSlices', label: 'Glitch Slice Tear', category: 'postfx', defaultAmp: 0.75, maxAmp: 1, stepAmp: 0.05, defaultSpeed: 1, color: '#EC4899' },
+  { id: 'vhsTrack', label: 'VHS Tracking Warp', category: 'postfx', defaultAmp: 0.8, maxAmp: 1, stepAmp: 0.05, defaultSpeed: 1, color: '#D946EF' },
+  { id: 'crtScanlines', label: 'CRT Scanlines', category: 'postfx', defaultAmp: 0.8, maxAmp: 1, stepAmp: 0.05, defaultSpeed: 1, color: '#A855F7' },
+  { id: 'pixelate', label: 'Pixelate Mosaic', category: 'postfx', defaultAmp: 7, maxAmp: 24, stepAmp: 1, defaultSpeed: 1, color: '#6366F1' },
+  { id: 'afterimage', label: 'Afterimage Echo Trail', category: 'postfx', defaultAmp: 0.72, maxAmp: 0.92, stepAmp: 0.02, defaultSpeed: 1, color: '#22D3EE' },
+  { id: 'mirrorSplit', label: 'Kaleido Mirror Split', category: 'postfx', defaultAmp: 0.9, maxAmp: 1, stepAmp: 0.05, defaultSpeed: 1, color: '#06B6D4' },
+  { id: 'radialBlur', label: 'Radial Zoom Blur', category: 'postfx', defaultAmp: 0.75, maxAmp: 1, stepAmp: 0.05, defaultSpeed: 1, color: '#38BDF8' },
+  { id: 'bloomGlow', label: 'Dreamy Bloom Glow', category: 'postfx', defaultAmp: 0.7, maxAmp: 1, stepAmp: 0.05, defaultSpeed: 1, color: '#FDE047' },
+  { id: 'invertColors', label: 'Invert Colors Pulse', category: 'postfx', defaultAmp: 0.85, maxAmp: 1, stepAmp: 0.05, defaultSpeed: 1, color: '#F8FAFC' },
+  { id: 'hueCycle', label: 'Rainbow Hue Cycle', category: 'postfx', defaultAmp: 10, maxAmp: 40, stepAmp: 1, defaultSpeed: 1, color: '#E879F9' },
+  { id: 'colorTintShift', label: 'Prism Color Wash', category: 'postfx', defaultAmp: 0.65, maxAmp: 1, stepAmp: 0.05, defaultSpeed: 1, color: '#C084FC' },
+  { id: 'duotoneNeon', label: 'Cyberpunk Duotone', category: 'postfx', defaultAmp: 0.75, maxAmp: 1, stepAmp: 0.05, defaultSpeed: 1, color: '#F472B6' },
+  { id: 'grayscale', label: 'Noir Grayscale', category: 'postfx', defaultAmp: 0.95, maxAmp: 1, stepAmp: 0.05, defaultSpeed: 1, color: '#94A3B8' },
+  { id: 'sepiaFilm', label: 'Vintage Sepia Film', category: 'postfx', defaultAmp: 0.85, maxAmp: 1, stepAmp: 0.05, defaultSpeed: 1, color: '#D97706' },
+  { id: 'contrastPunch', label: 'Contrast Impact Punch', category: 'postfx', defaultAmp: 0.8, maxAmp: 1.5, stepAmp: 0.05, defaultSpeed: 1, color: '#FB923C' },
+  { id: 'vignettePulse', label: 'Vignette Pulse', category: 'postfx', defaultAmp: 0.75, maxAmp: 1, stepAmp: 0.05, defaultSpeed: 1, color: '#64748B' },
+  { id: 'cinemaBars', label: 'Black Bars (Letterbox)', category: 'postfx', defaultAmp: 0.85, maxAmp: 1, stepAmp: 0.05, defaultSpeed: 1, color: '#CBD5E1' },
+  { id: 'flashBeat', label: 'Beat Flash Strobe', category: 'postfx', defaultAmp: 0.55, maxAmp: 1, stepAmp: 0.05, defaultSpeed: 1, color: '#FEF08A' },
+  { id: 'staticNoise', label: 'TV Static Snow', category: 'postfx', defaultAmp: 0.6, maxAmp: 1, stepAmp: 0.05, defaultSpeed: 1, color: '#E2E8F0' },
+  { id: 'speedLines', label: 'Anime Speed Lines', category: 'postfx', defaultAmp: 0.75, maxAmp: 1, stepAmp: 0.05, defaultSpeed: 1, color: '#FFFFFF' },
+  { id: 'spotlightBeam', label: 'Stage Spotlights', category: 'postfx', defaultAmp: 0.85, maxAmp: 1, stepAmp: 0.05, defaultSpeed: 1, color: '#38BDF8' },
+
+  // Strumline Movement FX (20)
   { id: 'strumSwing', label: 'Strumline Swing', category: 'strum', defaultAmp: 70, maxAmp: 240, stepAmp: 2, defaultSpeed: 1, color: '#22D3EE' },
   { id: 'strumOrbit', label: 'Strum Orbit', category: 'strum', defaultAmp: 42, maxAmp: 150, stepAmp: 2, defaultSpeed: 1, color: '#14B8A6' },
+  { id: 'strumPendulum', label: 'Strum Pendulum', category: 'strum', defaultAmp: 68, maxAmp: 200, stepAmp: 2, defaultSpeed: 1, color: '#2DD4BF' },
+  { id: 'strumDiamond', label: 'Strum Diamond Path', category: 'strum', defaultAmp: 48, maxAmp: 160, stepAmp: 2, defaultSpeed: 1, color: '#34D399' },
+  { id: 'strumFigure8', label: 'Strum Figure-8 (∞)', category: 'strum', defaultAmp: 58, maxAmp: 180, stepAmp: 2, defaultSpeed: 1, color: '#06B6D4' },
   { id: 'strumSpread', label: 'Strum Accordion', category: 'strum', defaultAmp: 26, maxAmp: 80, stepAmp: 1, defaultSpeed: 1, color: '#10B981' },
   { id: 'strumCross', label: 'Strum Cross-Over', category: 'strum', defaultAmp: 54, maxAmp: 180, stepAmp: 2, defaultSpeed: 1, color: '#34D399' },
+  { id: 'strumWaveSkew', label: 'Strum Depth Wave', category: 'strum', defaultAmp: 36, maxAmp: 120, stepAmp: 2, defaultSpeed: 1, color: '#14B8A6' },
+  { id: 'strumScatter', label: 'Strum Beat Scatter', category: 'strum', defaultAmp: 42, maxAmp: 140, stepAmp: 2, defaultSpeed: 1, color: '#F97316' },
+  { id: 'strumPulseAlpha', label: 'Strum Ghost Pulse', category: 'strum', defaultAmp: 0.75, maxAmp: 1, stepAmp: 0.05, defaultSpeed: 1, color: '#94A3B8' },
   { id: 'strumJump', label: 'Strumline Jump', category: 'strum', defaultAmp: 38, maxAmp: 140, stepAmp: 2, defaultSpeed: 1, color: '#FBBF24' },
   { id: 'centerPlayer', label: 'Center Player Strums', category: 'strum', defaultAmp: 1, maxAmp: 1, stepAmp: 0.05, defaultSpeed: 1, color: '#F59E0B' },
   { id: 'sineX', label: 'Lane Sine X', category: 'strum', defaultAmp: 36, maxAmp: 180, stepAmp: 1, defaultSpeed: 1, color: '#38BDF8' },
@@ -95,19 +136,45 @@ const MODIFIER_TYPES: {
   { id: 'spin', label: 'Receptor Spin', category: 'strum', defaultAmp: 25, maxAmp: 120, stepAmp: 1, defaultSpeed: 1, color: '#10B981' },
   { id: 'swap', label: 'Swap Sides', category: 'strum', defaultAmp: 1, maxAmp: 1, stepAmp: 0.05, defaultSpeed: 1, color: '#F97316' },
 
-  // Incoming Note Path Movement FX
+  // Incoming Note Path Movement FX (13)
   { id: 'noteSnake', label: 'Note Snake Wave', category: 'note', defaultAmp: 46, maxAmp: 160, stepAmp: 2, defaultSpeed: 1, color: '#F43F5E' },
   { id: 'noteZigzag', label: 'Note Zigzag', category: 'note', defaultAmp: 42, maxAmp: 150, stepAmp: 2, defaultSpeed: 1, color: '#FB923C' },
   { id: 'noteSpiral', label: 'Note 3D Spiral', category: 'note', defaultAmp: 44, maxAmp: 150, stepAmp: 2, defaultSpeed: 1, color: '#E879F9' },
   { id: 'noteBoomerang', label: 'Note Boomerang', category: 'note', defaultAmp: 55, maxAmp: 180, stepAmp: 2, defaultSpeed: 1, color: '#C084FC' },
   { id: 'noteTornado', label: 'Note Tornado', category: 'note', defaultAmp: 40, maxAmp: 140, stepAmp: 2, defaultSpeed: 1, color: '#2DD4BF' },
+  { id: 'noteWaveY', label: 'Note Speed Wave Y', category: 'note', defaultAmp: 34, maxAmp: 120, stepAmp: 2, defaultSpeed: 1, color: '#38BDF8' },
+  { id: 'noteElastic', label: 'Note Elastic Snap', category: 'note', defaultAmp: 32, maxAmp: 120, stepAmp: 2, defaultSpeed: 1, color: '#F472B6' },
+  { id: 'noteSplitSide', label: 'Note Split Converge', category: 'note', defaultAmp: 48, maxAmp: 140, stepAmp: 2, defaultSpeed: 1, color: '#A78BFA' },
+  { id: 'noteSpinIn', label: 'Note Spin-In', category: 'note', defaultAmp: 60, maxAmp: 180, stepAmp: 5, defaultSpeed: 1, color: '#10B981' },
+  { id: 'noteBounceIn', label: 'Note Bounce Drop', category: 'note', defaultAmp: 32, maxAmp: 110, stepAmp: 2, defaultSpeed: 1, color: '#FBBF24' },
+  { id: 'noteBlurFade', label: 'Note Shimmer Fade', category: 'note', defaultAmp: 0.78, maxAmp: 1, stepAmp: 0.05, defaultSpeed: 1, color: '#94A3B8' },
   { id: 'noteFlipScale', label: 'Note Pulse/Flip', category: 'note', defaultAmp: 30, maxAmp: 80, stepAmp: 2, defaultSpeed: 1.5, color: '#FACC15' },
   { id: 'stealth', label: 'Stealth Fade', category: 'note', defaultAmp: 0.92, maxAmp: 1, stepAmp: 0.05, defaultSpeed: 1, color: '#94A3B8' },
 
-  // HUD & Scroll FX
+  // HUD & Scroll FX (5)
   { id: 'hudWobble', label: 'HUD Tilt Wobble', category: 'hud', defaultAmp: 5, maxAmp: 35, stepAmp: 0.5, defaultSpeed: 1, color: '#8B5CF6' },
   { id: 'hudDrift', label: 'HUD Figure-8 Drift', category: 'hud', defaultAmp: 36, maxAmp: 140, stepAmp: 2, defaultSpeed: 1, color: '#A78BFA' },
+  { id: 'hudShake', label: 'HUD Rattle Shake', category: 'hud', defaultAmp: 12, maxAmp: 45, stepAmp: 1, defaultSpeed: 2, color: '#FB7185' },
+  { id: 'hudBreath', label: 'HUD Zoom Breath', category: 'hud', defaultAmp: 10, maxAmp: 35, stepAmp: 1, defaultSpeed: 0.75, color: '#818CF8' },
   { id: 'reverse', label: 'Reverse Scroll', category: 'hud', defaultAmp: 1, maxAmp: 1, stepAmp: 0.05, defaultSpeed: 1, color: '#EF4444' },
+
+  // Extended FX Pack (+16 -> 90 total)
+  { id: 'rgbWave', label: 'RGB Horizontal Wave', category: 'postfx', defaultAmp: 0.72, maxAmp: 1, stepAmp: 0.05, defaultSpeed: 1, color: '#F472B6' },
+  { id: 'heatShimmer', label: 'Heat Mirage Shimmer', category: 'postfx', defaultAmp: 0.65, maxAmp: 1, stepAmp: 0.05, defaultSpeed: 1, color: '#FB923C' },
+  { id: 'kaleidoQuad', label: '4-Way Kaleidoscope', category: 'postfx', defaultAmp: 0.9, maxAmp: 1, stepAmp: 0.05, defaultSpeed: 1, color: '#A855F7' },
+  { id: 'ripplePulse', label: 'Shockwave Ripples', category: 'postfx', defaultAmp: 0.85, maxAmp: 1, stepAmp: 0.05, defaultSpeed: 1, color: '#38BDF8' },
+  { id: 'zoomTunnel', label: 'Infinite Zoom Tunnel', category: 'postfx', defaultAmp: 0.8, maxAmp: 1, stepAmp: 0.05, defaultSpeed: 1, color: '#818CF8' },
+  { id: 'fisheyeGlow', label: 'Fisheye Tube Glow', category: 'postfx', defaultAmp: 0.8, maxAmp: 1, stepAmp: 0.05, defaultSpeed: 1, color: '#C084FC' },
+  { id: 'colorInversionPulse', label: 'Invert Band Pulse', category: 'postfx', defaultAmp: 0.85, maxAmp: 1, stepAmp: 0.05, defaultSpeed: 1, color: '#F8FAFC' },
+  { id: 'halftoneDots', label: 'Comic Halftone Dots', category: 'postfx', defaultAmp: 0.7, maxAmp: 1, stepAmp: 0.05, defaultSpeed: 1, color: '#94A3B8' },
+  { id: 'matrixRain', label: 'Matrix Code Rain', category: 'postfx', defaultAmp: 0.8, maxAmp: 1, stepAmp: 0.05, defaultSpeed: 1, color: '#34D399' },
+  { id: 'thunderFlash', label: 'Lightning Thunder Strike', category: 'postfx', defaultAmp: 0.9, maxAmp: 1, stepAmp: 0.05, defaultSpeed: 1, color: '#E0F2FE' },
+  { id: 'screenOrbit', label: 'Screen Orbit Circle', category: 'screen', defaultAmp: 36, maxAmp: 120, stepAmp: 2, defaultSpeed: 0.75, color: '#38BDF8' },
+  { id: 'screenSway', label: 'Screen Horizon Sway', category: 'screen', defaultAmp: 14, maxAmp: 45, stepAmp: 1, defaultSpeed: 0.65, color: '#60A5FA' },
+  { id: 'screenBounceY', label: 'Screen Beat Bounce Y', category: 'screen', defaultAmp: 34, maxAmp: 120, stepAmp: 2, defaultSpeed: 1, color: '#FB7185' },
+  { id: 'strumSpiral', label: 'Strum Spiral Orbit', category: 'strum', defaultAmp: 52, maxAmp: 160, stepAmp: 2, defaultSpeed: 1, color: '#2DD4BF' },
+  { id: 'noteRainbowTint', label: 'Note Energy Pulse', category: 'note', defaultAmp: 0.85, maxAmp: 1, stepAmp: 0.05, defaultSpeed: 1, color: '#E879F9' },
+  { id: 'noteZoomPulse', label: 'Note Beat Zoom Pop', category: 'note', defaultAmp: 26, maxAmp: 80, stepAmp: 2, defaultSpeed: 1, color: '#FACC15' },
 ];
 
 const EASE_OPTIONS: ModchartEase[] = ['linear', 'sineInOut', 'quadOut', 'backOut', 'elasticOut'];
@@ -251,6 +318,7 @@ export const ModchartEditor: React.FC<ModchartEditorProps> = ({
   const [selectedEffectId, setSelectedEffectId] = useState<string | null>(null);
   const [selectedTweenId, setSelectedTweenId] = useState<string | null>(null);
   const [modCategory, setModCategory] = useState<ModCategory>('all');
+  const [modSearch, setModSearch] = useState('');
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [undoStack, setUndoStack] = useState<ModchartData[]>([]);
   const [redoStack, setRedoStack] = useState<ModchartData[]>([]);
@@ -541,6 +609,13 @@ export const ModchartEditor: React.FC<ModchartEditorProps> = ({
       | 'STRUM_ORBIT_WAVE'
       | 'TORNADO_CHAOS'
       | 'STEALTH_SOLO'
+      | 'GLITCH_STORM'
+      | 'VHS_NIGHTMARE'
+      | 'HYPER_CHROME'
+      | 'CYBER_KALEIDO'
+      | 'CINEMA_OVERDRIVE'
+      | 'THUNDER_STORM'
+      | 'QUAD_MIRAGE'
       | 'CLEAR'
   ) => {
     audioEngine.playUIConfirm();
@@ -642,6 +717,84 @@ export const ModchartEditor: React.FC<ModchartEditorProps> = ({
           { id: 'pre_tor_n', type: 'noteTornado', startTimeMs: 0, endTimeMs: fullEnd, intensity: 44, speed: 1.25, target: 'all' },
           { id: 'pre_tor_cr', type: 'strumCross', startTimeMs: 0, endTimeMs: fullEnd, intensity: 48, speed: 1, target: 'all' },
           { id: 'pre_tor_dr', type: 'hudDrift', startTimeMs: 0, endTimeMs: fullEnd, intensity: 32, speed: 0.75, target: 'all' },
+        ],
+        tweens: [],
+      });
+    } else if (preset === 'GLITCH_STORM') {
+      commitModchart({
+        effects: [
+          { id: 'pre_gl_s', type: 'glitchSlices', startTimeMs: 0, endTimeMs: fullEnd, intensity: 0.85, speed: 1, target: 'all' },
+          { id: 'pre_gl_c', type: 'chromaticSplit', startTimeMs: 0, endTimeMs: fullEnd, intensity: 12, speed: 1, target: 'all' },
+          { id: 'pre_gl_q', type: 'screenQuake', startTimeMs: 0, endTimeMs: fullEnd, intensity: 14, speed: 2, target: 'all' },
+          { id: 'pre_gl_inv', type: 'invertColors', startTimeMs: cur, endTimeMs: Math.min(fullEnd, cur + beatMs * 8), intensity: 0.85, speed: 1, target: 'all' },
+          { id: 'pre_gl_st', type: 'staticNoise', startTimeMs: 0, endTimeMs: fullEnd, intensity: 0.25, speed: 1, target: 'all' },
+        ],
+        tweens: [],
+      });
+    } else if (preset === 'VHS_NIGHTMARE') {
+      commitModchart({
+        effects: [
+          { id: 'pre_vhs_t', type: 'vhsTrack', startTimeMs: 0, endTimeMs: fullEnd, intensity: 0.9, speed: 1, target: 'all' },
+          { id: 'pre_vhs_crt', type: 'crtScanlines', startTimeMs: 0, endTimeMs: fullEnd, intensity: 0.85, speed: 1, target: 'all' },
+          { id: 'pre_vhs_chr', type: 'chromaticSplit', startTimeMs: 0, endTimeMs: fullEnd, intensity: 8, speed: 1, target: 'all' },
+          { id: 'pre_vhs_vig', type: 'vignettePulse', startTimeMs: 0, endTimeMs: fullEnd, intensity: 0.8, speed: 1, target: 'all' },
+          { id: 'pre_vhs_shx', type: 'screenShearX', startTimeMs: 0, endTimeMs: fullEnd, intensity: 6, speed: 0.5, target: 'all' },
+        ],
+        tweens: [],
+      });
+    } else if (preset === 'HYPER_CHROME') {
+      commitModchart({
+        effects: [
+          { id: 'pre_hc_chr', type: 'chromaticSplit', startTimeMs: 0, endTimeMs: fullEnd, intensity: 14, speed: 1, target: 'all' },
+          { id: 'pre_hc_aft', type: 'afterimage', startTimeMs: 0, endTimeMs: fullEnd, intensity: 0.72, speed: 1, target: 'all' },
+          { id: 'pre_hc_blm', type: 'bloomGlow', startTimeMs: 0, endTimeMs: fullEnd, intensity: 0.65, speed: 1, target: 'all' },
+          { id: 'pre_hc_hue', type: 'hueCycle', startTimeMs: 0, endTimeMs: fullEnd, intensity: 10, speed: 1, target: 'all' },
+          { id: 'pre_hc_fig', type: 'strumFigure8', startTimeMs: 0, endTimeMs: fullEnd, intensity: 52, speed: 1, target: 'all' },
+        ],
+        tweens: [],
+      });
+    } else if (preset === 'CYBER_KALEIDO') {
+      commitModchart({
+        effects: [
+          { id: 'pre_ck_mir', type: 'mirrorSplit', startTimeMs: 0, endTimeMs: fullEnd, intensity: 0.9, speed: 1, target: 'all' },
+          { id: 'pre_ck_duo', type: 'duotoneNeon', startTimeMs: 0, endTimeMs: fullEnd, intensity: 0.72, speed: 1, target: 'all' },
+          { id: 'pre_ck_rad', type: 'radialBlur', startTimeMs: 0, endTimeMs: fullEnd, intensity: 0.65, speed: 1, target: 'all' },
+          { id: 'pre_ck_dia', type: 'strumDiamond', startTimeMs: 0, endTimeMs: fullEnd, intensity: 46, speed: 1, target: 'all' },
+          { id: 'pre_ck_spn', type: 'noteSpinIn', startTimeMs: 0, endTimeMs: fullEnd, intensity: 55, speed: 1, target: 'all' },
+        ],
+        tweens: [],
+      });
+    } else if (preset === 'CINEMA_OVERDRIVE') {
+      commitModchart({
+        effects: [
+          { id: 'pre_co_bar', type: 'cinemaBars', startTimeMs: 0, endTimeMs: fullEnd, intensity: 0.9, speed: 1, target: 'all' },
+          { id: 'pre_co_spt', type: 'spotlightBeam', startTimeMs: 0, endTimeMs: fullEnd, intensity: 0.85, speed: 1, target: 'all' },
+          { id: 'pre_co_spd', type: 'speedLines', startTimeMs: 0, endTimeMs: fullEnd, intensity: 0.65, speed: 1, target: 'all' },
+          { id: 'pre_co_con', type: 'contrastPunch', startTimeMs: 0, endTimeMs: fullEnd, intensity: 0.75, speed: 1, target: 'all' },
+          { id: 'pre_co_sq', type: 'screenSquash', startTimeMs: 0, endTimeMs: fullEnd, intensity: 10, speed: 1, target: 'all' },
+          { id: 'pre_co_fl', type: 'flashBeat', startTimeMs: 0, endTimeMs: fullEnd, intensity: 0.45, speed: 1, target: 'all' },
+        ],
+        tweens: [],
+      });
+    } else if (preset === 'THUNDER_STORM') {
+      commitModchart({
+        effects: [
+          { id: 'pre_ts_lt', type: 'thunderFlash', startTimeMs: 0, endTimeMs: fullEnd, intensity: 0.92, speed: 1, target: 'all' },
+          { id: 'pre_ts_rp', type: 'ripplePulse', startTimeMs: 0, endTimeMs: fullEnd, intensity: 0.8, speed: 1, target: 'all' },
+          { id: 'pre_ts_qk', type: 'screenQuake', startTimeMs: 0, endTimeMs: fullEnd, intensity: 10, speed: 1.4, target: 'all' },
+          { id: 'pre_ts_vig', type: 'vignettePulse', startTimeMs: 0, endTimeMs: fullEnd, intensity: 0.85, speed: 1, target: 'all' },
+          { id: 'pre_ts_bar', type: 'cinemaBars', startTimeMs: 0, endTimeMs: fullEnd, intensity: 0.8, speed: 1, target: 'all' },
+        ],
+        tweens: [],
+      });
+    } else if (preset === 'QUAD_MIRAGE') {
+      commitModchart({
+        effects: [
+          { id: 'pre_qm_kq', type: 'kaleidoQuad', startTimeMs: 0, endTimeMs: fullEnd, intensity: 0.85, speed: 1, target: 'all' },
+          { id: 'pre_qm_tn', type: 'zoomTunnel', startTimeMs: 0, endTimeMs: fullEnd, intensity: 0.72, speed: 1, target: 'all' },
+          { id: 'pre_qm_rw', type: 'rgbWave', startTimeMs: 0, endTimeMs: fullEnd, intensity: 0.5, speed: 1, target: 'all' },
+          { id: 'pre_qm_mx', type: 'matrixRain', startTimeMs: 0, endTimeMs: fullEnd, intensity: 0.65, speed: 1, target: 'all' },
+          { id: 'pre_qm_sp', type: 'strumSpiral', startTimeMs: 0, endTimeMs: fullEnd, intensity: 46, speed: 1, target: 'all' },
         ],
         tweens: [],
       });
@@ -896,19 +1049,21 @@ export const ModchartEditor: React.FC<ModchartEditorProps> = ({
           const activeBpm = conductor.bpm || chart.bpm || 120;
           const frame = evaluateModchartFrame(modchart, curMs, activeBpm, keyCount);
 
-          // 0. Full-Screen Modchart Transform (Screen Rotate / Roll / Zoom)
-          const hasScreenTransform =
-            frame.screenAngleDeg !== 0 ||
-            frame.screenZoom !== 1 ||
-            frame.screenX !== 0 ||
-            frame.screenY !== 0;
+          // 0. Full-Screen Modchart Transform (Screen Rotate / Roll / Zoom / Shear / Mirror / Drift)
           ctx.save();
-          if (hasScreenTransform) {
-            ctx.translate(W / 2 + frame.screenX, H / 2 + frame.screenY);
-            if (frame.screenAngleDeg !== 0) ctx.rotate((frame.screenAngleDeg * Math.PI) / 180);
-            if (frame.screenZoom !== 1) ctx.scale(frame.screenZoom, frame.screenZoom);
-            ctx.translate(-W / 2, -H / 2);
-          }
+          applyModchartScreenTransform(
+            ctx,
+            W,
+            H,
+            frame.screenX,
+            frame.screenY,
+            frame.screenAngleDeg,
+            frame.screenZoom,
+            frame.screenScaleX,
+            frame.screenScaleY,
+            frame.screenShearX,
+            frame.screenShearY
+          );
 
           // 1. Optional Stage + Characters background (dimmed slightly so arrows pop clearly)
           if (showStageBg && stage) {
@@ -1156,6 +1311,7 @@ export const ModchartEditor: React.FC<ModchartEditorProps> = ({
 
           ctx.restore(); // End HUD transform
           ctx.restore(); // End Full-Screen transform
+          applyModchartPostFx(canvas, ctx, frame.postFx, curMs, beatBounce, true);
         }
       }
 
@@ -1537,6 +1693,90 @@ export const ModchartEditor: React.FC<ModchartEditorProps> = ({
           <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-xs">
             <button
               type="button"
+              onClick={() => applyPreset('GLITCH_STORM')}
+              className="py-2 px-2.5 rounded-lg bg-rose-500/25 hover:bg-rose-500/35 border border-rose-400/40 font-bold text-rose-100 whitespace-nowrap"
+            >
+              Glitch Storm
+            </button>
+            <button
+              type="button"
+              onClick={() => applyPreset('VHS_NIGHTMARE')}
+              className="py-2 px-2.5 rounded-lg bg-fuchsia-500/25 hover:bg-fuchsia-500/35 border border-fuchsia-400/40 font-bold text-fuchsia-100 whitespace-nowrap"
+            >
+              VHS Nightmare
+            </button>
+            <button
+              type="button"
+              onClick={() => applyPreset('HYPER_CHROME')}
+              className="py-2 px-2.5 rounded-lg bg-cyan-500/25 hover:bg-cyan-500/35 border border-cyan-400/40 font-bold text-cyan-100 whitespace-nowrap"
+            >
+              Hyper Chrome
+            </button>
+            <button
+              type="button"
+              onClick={() => applyPreset('CYBER_KALEIDO')}
+              className="py-2 px-2.5 rounded-lg bg-violet-500/25 hover:bg-violet-500/35 border border-violet-400/40 font-bold text-violet-100 whitespace-nowrap"
+            >
+              Cyber Kaleido
+            </button>
+            <button
+              type="button"
+              onClick={() => applyPreset('CINEMA_OVERDRIVE')}
+              className="py-2 px-2.5 rounded-lg bg-amber-500/25 hover:bg-amber-500/35 border border-amber-400/40 font-bold text-amber-100 whitespace-nowrap"
+            >
+              Cinema Overdrive
+            </button>
+            <button
+              type="button"
+              onClick={() => applyPreset('THUNDER_STORM')}
+              className="py-2 px-2.5 rounded-lg bg-sky-500/25 hover:bg-sky-500/35 border border-sky-300/40 font-bold text-sky-100 whitespace-nowrap"
+            >
+              Thunder Storm
+            </button>
+            <button
+              type="button"
+              onClick={() => applyPreset('QUAD_MIRAGE')}
+              className="py-2 px-2.5 rounded-lg bg-emerald-500/25 hover:bg-emerald-500/35 border border-emerald-400/40 font-bold text-emerald-100 whitespace-nowrap"
+            >
+              Quad Mirage
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const hasBars = modchart.effects.some((e) => e.type === 'cinemaBars');
+                if (hasBars) {
+                  commitModchart({
+                    ...modchart,
+                    effects: modchart.effects.filter((e) => e.type !== 'cinemaBars'),
+                  });
+                } else {
+                  commitModchart({
+                    ...modchart,
+                    effects: [
+                      ...modchart.effects,
+                      {
+                        id: `fx_bars_${Date.now()}`,
+                        type: 'cinemaBars',
+                        startTimeMs: 0,
+                        endTimeMs: Math.max(30000, songEndMs),
+                        intensity: 0.85,
+                        speed: 1,
+                        target: 'all',
+                      },
+                    ],
+                  });
+                }
+              }}
+              className={`py-2 px-2.5 rounded-lg border font-bold whitespace-nowrap ${
+                modchart.effects.some((e) => e.type === 'cinemaBars')
+                  ? 'bg-white text-black border-white'
+                  : 'bg-slate-900 hover:bg-slate-800 border-white/25 text-white'
+              }`}
+            >
+              {modchart.effects.some((e) => e.type === 'cinemaBars') ? 'Black Bars: ON' : '+ Black Bars'}
+            </button>
+            <button
+              type="button"
               onClick={() => applyPreset('SCREEN_TILT_ROLL')}
               className="py-2 px-2.5 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/30 font-bold text-sky-200 whitespace-nowrap"
             >
@@ -1734,33 +1974,47 @@ export const ModchartEditor: React.FC<ModchartEditorProps> = ({
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-            {(
-              [
-                { id: 'all', label: `All (${MODIFIER_TYPES.length})` },
-                { id: 'screen', label: 'Screen & Cam' },
-                { id: 'strum', label: 'Strumline Movement' },
-                { id: 'note', label: 'Note Movement' },
-                { id: 'hud', label: 'HUD & Scroll' },
-              ] as const
-            ).map((cat) => (
-              <button
-                key={cat.id}
-                type="button"
-                onClick={() => setModCategory(cat.id)}
-                className={`px-2.5 py-1 rounded-lg font-bold transition-colors ${
-                  modCategory === cat.id
-                    ? 'bg-cyan-400 text-slate-950'
-                    : 'bg-white/5 hover:bg-white/10 text-slate-300'
-                }`}
-              >
-                {cat.label}
-              </button>
-            ))}
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(
+                [
+                  { id: 'all', label: `All (${MODIFIER_TYPES.length})` },
+                  { id: 'postfx', label: `Post-FX (${MODIFIER_TYPES.filter((m) => m.category === 'postfx').length})` },
+                  { id: 'screen', label: `Screen (${MODIFIER_TYPES.filter((m) => m.category === 'screen').length})` },
+                  { id: 'strum', label: `Strums (${MODIFIER_TYPES.filter((m) => m.category === 'strum').length})` },
+                  { id: 'note', label: `Notes (${MODIFIER_TYPES.filter((m) => m.category === 'note').length})` },
+                  { id: 'hud', label: `HUD (${MODIFIER_TYPES.filter((m) => m.category === 'hud').length})` },
+                ] as const
+              ).map((cat) => (
+                <button
+                  key={cat.id}
+                  type="button"
+                  onClick={() => setModCategory(cat.id)}
+                  className={`px-2.5 py-1 rounded-lg font-bold transition-colors ${
+                    modCategory === cat.id
+                      ? 'bg-cyan-400 text-slate-950'
+                      : 'bg-white/5 hover:bg-white/10 text-slate-300'
+                  }`}
+                >
+                  {cat.label}
+                </button>
+              ))}
+            </div>
+            <input
+              type="text"
+              value={modSearch}
+              onChange={(e) => setModSearch(e.target.value)}
+              placeholder="Search FX..."
+              className="px-2.5 py-1 rounded-lg bg-white/5 border border-white/10 text-xs text-white placeholder:text-slate-500 focus:outline-none focus:border-cyan-400 w-36"
+            />
           </div>
 
-          <div className="flex flex-wrap gap-1.5">
-            {MODIFIER_TYPES.filter((m) => modCategory === 'all' || m.category === modCategory).map((m) => (
+          <div className="flex flex-wrap gap-1.5 max-h-48 overflow-y-auto pr-1">
+            {MODIFIER_TYPES.filter((m) => {
+              if (modCategory !== 'all' && m.category !== modCategory) return false;
+              const q = modSearch.trim().toLowerCase();
+              return !q || m.label.toLowerCase().includes(q) || m.id.toLowerCase().includes(q);
+            }).map((m) => (
               <button
                 key={m.id}
                 type="button"

@@ -137,7 +137,7 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
         created.push({ id, name: file.name, path, kind: 'image', size: file.size, url, width: dims.w, height: dims.h });
       } else if (/\.(ttf|otf)$/i.test(lower)) {
         onLoadFontAsset(file);
-        created.push({ id, name: file.name, path, kind: 'font', size: file.size });
+        created.push({ id, name: file.name, path, kind: 'font', size: file.size, file });
       } else if (lower.endsWith('.json')) {
         const rawText = await file.text();
         created.push({ id, name: file.name, path, kind: 'chart', size: file.size, rawText });
@@ -202,7 +202,10 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
               multiple
               accept=".ogg,.mp3,.wav,.png,.jpg,.jpeg,.webp,.json,.ttf,.otf,.xml,.lua,.hx,.hxc"
               className="hidden"
-              onChange={(e) => e.target.files && handleFiles(e.target.files)}
+              onChange={(e) => {
+                if (e.target.files) handleFiles(e.target.files);
+                e.target.value = '';
+              }}
             />
           </div>
 
@@ -377,6 +380,32 @@ export const AssetManager: React.FC<AssetManagerProps> = ({
                   >
                     Create Custom Note Type from Image
                   </button>
+                )}
+              </div>
+            )}
+
+            {selectedAsset.kind === 'font' && (
+              <div className="p-4 rounded-xl bg-white/5 border border-white/10 space-y-3">
+                <div className="p-4 rounded-lg bg-black/50 border border-white/10 text-center space-y-1">
+                  <div className="font-display text-2xl font-extrabold text-white fnf-stroke-sm">
+                    FUNKIN&apos; 123456
+                  </div>
+                  <div className="text-[11px] text-slate-400">
+                    Saved in browser storage until you change or reset it.
+                  </div>
+                </div>
+                {selectedAsset.file ? (
+                  <button
+                    type="button"
+                    onClick={() => onLoadFontAsset(selectedAsset.file!)}
+                    className="w-full py-2.5 rounded-lg bg-pink-500 hover:bg-pink-400 text-white font-bold text-xs"
+                  >
+                    Set as Active UI Font
+                  </button>
+                ) : (
+                  <div className="text-xs text-amber-300">
+                    Re-drop this font file to store a durable copy for switching anytime.
+                  </div>
                 )}
               </div>
             )}

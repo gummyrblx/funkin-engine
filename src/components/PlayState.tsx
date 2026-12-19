@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   CharacterConfig,
   CharacterPose,
+  CharacterShaderConfig,
   ChartNote,
   CustomNoteTypeConfig,
   Difficulty,
@@ -9,6 +10,7 @@ import {
   EnginePrefs,
   GameCustomConfig,
   Judgement,
+  NoteAnimStep,
   NoteCharTarget,
   PlayResults,
   PoseOffset,
@@ -19,6 +21,7 @@ import {
 import { audioEngine } from '../engine/audio';
 import { Conductor } from '../engine/conductor';
 import { evaluateModchartFrame, evaluateNotePathOffset, NotePathOffset } from '../engine/modcharts';
+import { applyModchartPostFx, applyModchartScreenTransform } from '../engine/modchartFx';
 import { detectOptimizationPreset, OPTIMIZATION_PRESETS } from '../engine/storage';
 import {
   BUILTIN_NOTE_TYPES,
@@ -31,16 +34,22 @@ import {
 import {
   drawArrowShape,
   drawCharacter,
+  drawCustomHealthBar,
   drawCustomNoteFrame,
   drawCustomTypeNoteShape,
+  drawHealthIcon,
   drawHurtNoteShape,
-  drawProceduralHealthIcon,
+  drawNoteSplashFrame,
   drawStageForegroundLayers,
   drawStageLayers,
   drawStageScreenOverlays,
+  drawSustainHoldCover,
   getCachedImage,
+  getCustomNoteSheetRefDim,
+  HealthIconState,
   preloadImage,
 } from '../engine/renderer';
+import { filterNormalNoteStyles } from './NoteStyleSelector';
 
 function resolveStageCameraTarget(stage: StageConfig, role: 'bf' | 'dad' | 'gf'): { x: number; y: number } {
   const explicit = stage.camTargets?.[role];
@@ -115,11 +124,28 @@ interface SplashRing {
   color: string;
 }
 
+interface SpriteSplash {
+  lane: number;
+  x: number;
+  y: number;
+  poseIdx: number;
+  life: number;
+  maxLife: number;
+  noteSize: number;
+}
+
 interface FloatingPopup {
   text: string;
   color: string;
   combo: number;
   life: number;
+  maxLife: number;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  msDiff?: number;
+  isMilestone?: boolean;
 }
 
 const POSE_FOR_LANE: CharacterPose[] = ['singLEFT', 'singDOWN', 'singUP', 'singRIGHT'];
@@ -184,6 +210,67 @@ function getFcTierTag(judgements: Record<Judgement, number>, misses: number): st
   return misses < 10 ? 'SDCB' : 'Clear';
 }
 
+function isPunchEventName(name: string): boolean {
+  const low = name.trim().toLowerCase();
+  return (
+    low === 'punch' ||
+    low === 'punch!' ||
+    low === 'matt punch' ||
+    low === 'boxing punch' ||
+    low === 'punch mechanic' ||
+    low === 'dodge' ||
+    low === 'dodge!' ||
+    low === 'space dodge' ||
+    low === 'space to dodge' ||
+    low === 'punch (space to dodge)' ||
+    low === 'warning punch'
+  );
+}
+
+function isBlackBarsEventName(name: string): boolean {
+  const low = name.trim().toLowerCase();
+  return (
+    low === 'black bars' ||
+    low === 'blackbars' ||
+    low === 'black_bars' ||
+    low === 'cinema bars' ||
+    low === 'cinemabars' ||
+    low === 'cinematic bars' ||
+    low === 'letterbox' ||
+    low === 'widescreen'
+  );
+}
+
+interface PendingPunchStrike {
+  hitMs: number;
+  telegraphMs: number;
+  dodged: boolean;
+  resolved: boolean;
+}
+
+function buildPendingPunchesFromChart(
+  events: Array<{ time: number; event: string; value1: string; value2: string }>,
+  bpm: number
+): PendingPunchStrike[] {
+  const beatMs = (60 / Math.max(40, bpm || 120)) * 1000;
+  const list: PendingPunchStrike[] = [];
+  for (const ev of events) {
+    if (!isPunchEventName(ev.event)) continue;
+    const count = Math.max(1, Math.min(12, Math.round(parseFloat(ev.value1) || 1)));
+    const beatGap = Math.max(0.25, Math.min(4, parseFloat(ev.value2) || 1));
+    const stepMs = beatMs * beatGap;
+    for (let k = 0; k < count; k++) {
+      const hitMs = ev.time + k * stepMs;
+      const telegraphMs = Math.max(
+        280,
+        Math.min(980, k === 0 ? Math.min(beatMs * 1.25, 860) : Math.min(stepMs * 0.88, 760))
+      );
+      list.push({ hitMs, telegraphMs, dodged: false, resolved: false });
+    }
+  }
+  return list.sort((a, b) => a.hitMs - b.hitMs);
+}
+
 function hasCharAnim(char: CharacterConfig, animName: string): boolean {
   const lower = animName.toLowerCase();
   if (char.sparrowAnims) {
@@ -235,16 +322,47 @@ function resolveLinkedActionPose(
   return resolveSingPose(targetChar, finalIdx, action === 'alt_sing');
 }
 
-function getAnimDurationSec(char: CharacterConfig, animName: string, fallback: number = 0.55): number {
+function findCharAnimKey(char: CharacterConfig, animName: string): string | undefined {
+  const lower = animName.toLowerCase();
+  if (char.sparrowAnims) {
+    return Object.keys(char.sparrowAnims).find(
+      (k) => k.toLowerCase() === lower && (char.sparrowAnims?.[k]?.length || 0) > 0
+    );
+  }
+  return undefined;
+}
+
+function resolveHoldLoopPose(char: CharacterConfig, basePose: string): string | null {
+  const candidates = [`${basePose}-loop`, `${basePose}-hold`, `${basePose}Loop`, `${basePose}Hold`];
+  for (const cand of candidates) {
+    const match = findCharAnimKey(char, cand);
+    if (match) return match;
+  }
+  return null;
+}
+
+function isCharAnimLooping(char: CharacterConfig, animName: string): boolean {
+  const lower = animName.toLowerCase();
+  if (lower.endsWith('-loop') || lower.endsWith('-hold')) return true;
+  const aKey = Object.keys(char.animations).find((k) => k.toLowerCase() === lower);
+  return Boolean(aKey && char.animations[aKey]?.loop);
+}
+
+function getAnimDurationSec(char: CharacterConfig, animName: string, fallback: number = 0.45): number {
   const lower = animName.toLowerCase();
   const sKey = char.sparrowAnims && Object.keys(char.sparrowAnims).find((k) => k.toLowerCase() === lower);
   const frames = sKey ? char.sparrowAnims?.[sKey] : undefined;
   const aKey = Object.keys(char.animations).find((k) => k.toLowerCase() === lower);
   const fps = (aKey ? char.animations[aKey]?.fps : undefined) || 24;
   if (frames && frames.length > 0) {
-    return Math.max(0.35, Math.min(2.4, frames.length / Math.max(8, fps)));
+    return Math.max(0.12, Math.min(2.4, frames.length / Math.max(8, fps)));
   }
   return fallback;
+}
+
+function getSingReleaseHoldSec(bpm: number): number {
+  const safeBpm = Number.isFinite(bpm) && bpm > 0 ? bpm : 120;
+  return Math.max(0.24, Math.min(0.46, (60 / safeBpm) * 0.72));
 }
 
 export const PlayState: React.FC<PlayStateProps> = ({
@@ -269,6 +387,8 @@ export const PlayState: React.FC<PlayStateProps> = ({
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const gameOverCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const hitboxOverlayRef = useRef<HTMLDivElement | null>(null);
+  const activePointersRef = useRef<Map<number, number>>(new Map());
   const [paused, setPaused] = useState(false);
   const [pauseIdx, setPauseIdx] = useState(0);
   const [pauseDiffSubmenu, setPauseDiffSubmenu] = useState(false);
@@ -277,6 +397,15 @@ export const PlayState: React.FC<PlayStateProps> = ({
   const [deathCount, setDeathCount] = useState(0);
   const [gameOverPhase, setGameOverPhase] = useState<'firstDeath' | 'deathLoop' | 'deathConfirm'>('firstDeath');
   const gameOverConfirmTimerRef = useRef<number | null>(null);
+  const [isTouchDevice, setIsTouchDevice] = useState(() => {
+    if (typeof window === 'undefined') return false;
+    return (
+      window.matchMedia?.('(pointer: coarse)').matches ||
+      navigator.maxTouchPoints > 0 ||
+      /Android|iPhone|iPad|iPod|Mobile|Tablet/i.test(navigator.userAgent)
+    );
+  });
+  const [audioSuspended, setAudioSuspended] = useState(() => audioEngine.isContextSuspended());
   const hasPendingStems =
     (Boolean(song.instFile) && !song.instBuffer) ||
     (Boolean(song.voicesFile) && !song.voicesBuffer) ||
@@ -287,6 +416,24 @@ export const PlayState: React.FC<PlayStateProps> = ({
   const [countdownText, setCountdownText] = useState<string | null>(
     startAtMs > 0 || hasPendingStems ? null : '3'
   );
+
+  useEffect(() => {
+    if (!audioSuspended) return;
+    const unlock = () => {
+      const ctx = audioEngine.ensureContext();
+      if (ctx.state === 'running') {
+        setAudioSuspended(false);
+      } else {
+        ctx.resume().then(() => setAudioSuspended(false)).catch(() => {});
+      }
+    };
+    window.addEventListener('pointerdown', unlock, { passive: true });
+    window.addEventListener('keydown', unlock);
+    return () => {
+      window.removeEventListener('pointerdown', unlock);
+      window.removeEventListener('keydown', unlock);
+    };
+  }, [audioSuspended]);
 
   const availableDifficulties: Difficulty[] = useMemo(() => {
     const diffs = song.availableDifficulties?.length
@@ -331,16 +478,45 @@ export const PlayState: React.FC<PlayStateProps> = ({
 
   const noteTypeMap = useMemo(() => {
     const map = new Map<string, CustomNoteTypeConfig>();
-    BUILTIN_NOTE_TYPES.forEach((nt) => {
-      map.set(nt.id, nt);
-      map.set(nt.id.toLowerCase(), nt);
-    });
-    noteTypes.forEach((nt) => {
-      map.set(nt.id, nt);
-      map.set(nt.id.toLowerCase(), nt);
-    });
+    const addEntry = (key: string, nt: CustomNoteTypeConfig) => {
+      const lower = key.toLowerCase();
+      const compact = lower.replace(/[\s_-]+/g, '');
+      map.set(key, nt);
+      map.set(lower, nt);
+      if (compact) map.set(compact, nt);
+    };
+    BUILTIN_NOTE_TYPES.forEach((nt) => addEntry(nt.id, nt));
+    noteTypes.forEach((nt) => addEntry(nt.id, nt));
     return map;
   }, [noteTypes]);
+
+  const playerBreakIntervals = useMemo(() => {
+    const pressable: Array<{ start: number; end: number }> = [];
+    for (const n of effectiveNotes) {
+      if (!n.isPlayer) continue;
+      const nt = resolveNoteTypeConfig(n, noteTypeMap);
+      if (nt.hitAction === 'damage' || nt.hitAction === 'kill' || nt.missAction === 'ignore') {
+        continue;
+      }
+      pressable.push({ start: n.strumTime, end: n.strumTime + Math.max(0, n.sustainLength) });
+    }
+    if (pressable.length === 0) return [] as Array<{ start: number; end: number; kind: 'INTRO' | 'BREAK' }>;
+
+    const MIN_BREAK_MS = 3500;
+    const intervals: Array<{ start: number; end: number; kind: 'INTRO' | 'BREAK' }> = [];
+    if (pressable[0].start >= MIN_BREAK_MS) {
+      intervals.push({ start: 0, end: pressable[0].start, kind: 'INTRO' });
+    }
+    let lastEnd = pressable[0].end;
+    for (let i = 1; i < pressable.length; i++) {
+      const cur = pressable[i];
+      if (cur.start - lastEnd >= MIN_BREAK_MS) {
+        intervals.push({ start: lastEnd, end: cur.start, kind: 'BREAK' });
+      }
+      if (cur.end > lastEnd) lastEnd = cur.end;
+    }
+    return intervals;
+  }, [effectiveNotes, noteTypeMap]);
 
   useEffect(() => {
     noteTypes.forEach((nt) => {
@@ -359,7 +535,40 @@ export const PlayState: React.FC<PlayStateProps> = ({
     if (song.instakillNoteSheet?.imageUrl) {
       void preloadImage(song.instakillNoteSheet.imageUrl);
     }
-  }, [song.hurtNoteSheet?.imageUrl, song.instakillNoteSheet?.imageUrl, song.noteSheet?.imageUrl]);
+    if (song.noteSplashSheet?.imageUrl) {
+      void preloadImage(song.noteSplashSheet.imageUrl);
+    }
+    if (song.punchEventArtUrl) {
+      void preloadImage(song.punchEventArtUrl);
+    }
+  }, [
+    song.hurtNoteSheet?.imageUrl,
+    song.instakillNoteSheet?.imageUrl,
+    song.noteSheet?.imageUrl,
+    song.noteSplashSheet?.imageUrl,
+    song.punchEventArtUrl,
+  ]);
+
+  const punchArtImgRef = useRef<HTMLImageElement | null>(null);
+  const punchFrameRef = useRef(song.punchEventFrame || null);
+  punchFrameRef.current = song.punchEventFrame || null;
+  useEffect(() => {
+    if (!song.punchEventArtUrl) {
+      punchArtImgRef.current = null;
+      return;
+    }
+    const img = new Image();
+    img.onload = () => {
+      punchArtImgRef.current = img;
+    };
+    img.src = song.punchEventArtUrl;
+    return () => {
+      img.onload = null;
+    };
+  }, [song.punchEventArtUrl]);
+
+  const [dodgePromptActive, setDodgePromptActive] = useState(false);
+  const dodgePromptActiveRef = useRef(false);
 
   const activeEngine: EngineFormat = song.modFormat || chart.sourceFormat || 'native';
   const effectiveNoteSkin =
@@ -387,6 +596,16 @@ export const PlayState: React.FC<PlayStateProps> = ({
     }
     return findChar(chart.player2 || song.dadChar, 1);
   }, [characters, chart.player2, prefs.opponentOverrideId, song.dadChar]);
+  const dad2Char = useMemo(() => {
+    const rawId = (song.dad2Char || '').trim();
+    if (!rawId) return null;
+    const lower = rawId.toLowerCase();
+    return (
+      characters.find((c) => c.id.toLowerCase() === lower) ||
+      characters.find((c) => c.name.toLowerCase() === lower) ||
+      null
+    );
+  }, [characters, song.dad2Char]);
   const gfChar = useMemo(() => findChar(chart.gfVersion || song.gfChar, 2), [characters, chart.gfVersion, song.gfChar]);
   const extraCompanionInfo = useMemo(() => {
     const rawTarget = prefs.companionCharId || bfChar.linkedCharacterId || dadChar.linkedCharacterId || '';
@@ -439,6 +658,8 @@ export const PlayState: React.FC<PlayStateProps> = ({
     songTime: startAtMs,
     lastRafNow: performance.now(),
     scrollSpeed: initialScrollSpeed,
+    targetScrollSpeed: initialScrollSpeed,
+    scrollSpeedLerpRate: 8,
     health: 1.0,
     displayHealth: 1.0,
     score: 0,
@@ -457,11 +678,31 @@ export const PlayState: React.FC<PlayStateProps> = ({
     bfPoseElapsed: 0,
     bfPoseDur: 0.45,
     bfHoldTime: 0,
+    bfIsHolding: false,
+    bfHoldLooping: false,
+    bfHoldLoopElapsed: 0,
+    bfHoldBasePose: 'idle' as CharacterPose,
+    bfHoldNoteId: '',
     dadPose: 'idle' as CharacterPose,
     dadPoseTimer: 0,
     dadPoseElapsed: 0,
     dadPoseDur: 0.45,
     dadHoldTime: 0,
+    dadIsHolding: false,
+    dadHoldLooping: false,
+    dadHoldLoopElapsed: 0,
+    dadHoldBasePose: 'idle' as CharacterPose,
+    dadHoldNoteId: '',
+    dad2Pose: 'idle' as CharacterPose,
+    dad2PoseTimer: 0,
+    dad2PoseElapsed: 0,
+    dad2PoseDur: 0.45,
+    dad2HoldTime: 0,
+    dad2IsHolding: false,
+    dad2HoldLooping: false,
+    dad2HoldLoopElapsed: 0,
+    dad2HoldBasePose: 'idle' as CharacterPose,
+    dad2HoldNoteId: '',
     gfPose: 'idle' as CharacterPose,
     gfPoseTimer: 0,
     gfPoseElapsed: 0,
@@ -472,6 +713,10 @@ export const PlayState: React.FC<PlayStateProps> = ({
     companionPoseDur: 0.45,
     companionHoldTime: 0,
     companionIsHolding: false,
+    companionHoldLooping: false,
+    companionHoldLoopElapsed: 0,
+    companionHoldBasePose: 'idle' as CharacterPose,
+    currentBpm: chart.bpm,
     altAnimActive: false,
     camX: 0,
     camY: 0,
@@ -495,25 +740,52 @@ export const PlayState: React.FC<PlayStateProps> = ({
     oppReceptorGlow: Array.from({ length: keyCount }, () => 0),
     receptorScale: Array.from({ length: keyCount }, () => 1),
     oppReceptorScale: Array.from({ length: keyCount }, () => 1),
-    oppTapFlash: Array.from({ length: keyCount }, () => false),
-    botplayTapFlash: Array.from({ length: keyCount }, () => false),
+    oppConfirmTimers: Array.from({ length: keyCount }, () => 0),
+    botplayConfirmTimers: Array.from({ length: keyCount }, () => 0),
     splashes: [] as SplashParticle[],
     splashRings: [] as SplashRing[],
-    popup: null as (FloatingPopup & { msDiff?: number }) | null,
+    spriteSplashes: [] as SpriteSplash[],
+    popups: [] as FloatingPopup[],
     hitErrors: [] as Array<{ ms: number; color: string; life: number }>,
     hitNoteIds: new Set<string>(),
     nextProcessIdx: 0,
     firstVisibleIdx: 0,
     activeSustains: new Map<number, ChartNote>(),
     oppActiveSustains: new Map<number, ChartNote>(),
+    opp2ActiveSustains: new Map<number, ChartNote>(),
+    droppedSustainTimes: new Map<string, number>(),
     triggeredEventIds: new Set<string>(),
     lastStepTriggered: -1,
     punchTimesMs: [] as number[],
+    pendingPunches: buildPendingPunchesFromChart(chart.events, chart.bpm).map((pn) =>
+      startAtMs > 0 && pn.hitMs < startAtMs ? { ...pn, resolved: true } : pn
+    ) as PendingPunchStrike[],
+    punchFlashTimer: 0,
+    eventBlackBarsCurrent: 0,
+    eventBlackBarsTarget: 0,
+    eventBlackBarsSpeed: 2.2,
     eventShakeTimer: 0,
     eventShakeIntensity: 0,
     bfCharOverride: null as CharacterConfig | null,
     dadCharOverride: null as CharacterConfig | null,
+    dad2CharOverride: null as CharacterConfig | null,
     gfCharOverride: null as CharacterConfig | null,
+    stageOverride: null as StageConfig | null,
+    pendingNoteAnims: [] as Array<{
+      runAtMs: number;
+      target: NoteCharTarget;
+      characterId?: string;
+      anim: string;
+      cameoHoldMs?: number;
+      fallbackPoseIdx: number;
+      useAlt: boolean;
+    }>,
+    cameoRevert: {
+      bf: null as { revertAtMs: number; prev: CharacterConfig | null } | null,
+      dad: null as { revertAtMs: number; prev: CharacterConfig | null } | null,
+      dad2: null as { revertAtMs: number; prev: CharacterConfig | null } | null,
+      gf: null as { revertAtMs: number; prev: CharacterConfig | null } | null,
+    },
     ended: false,
     countdownDone: startAtMs > 0,
     lastGamepadMask: [false, false, false, false],
@@ -533,8 +805,28 @@ export const PlayState: React.FC<PlayStateProps> = ({
   hurtNoteSheetRef.current = song.hurtNoteSheet;
   const instakillNoteSheetRef = useRef(song.instakillNoteSheet);
   instakillNoteSheetRef.current = song.instakillNoteSheet;
+  const splashSheetRef = useRef(song.noteSplashSheet);
+  splashSheetRef.current = song.noteSplashSheet;
   const noteSkinRef = useRef(effectiveNoteSkin);
   noteSkinRef.current = effectiveNoteSkin;
+
+  useEffect(() => {
+    if (song.healthBar?.imageUrl) void preloadImage(song.healthBar.imageUrl);
+    if (song.healthBar?.overlayUrl) void preloadImage(song.healthBar.overlayUrl);
+    if (gameConfig.customHealthBar?.imageUrl) void preloadImage(gameConfig.customHealthBar.imageUrl);
+    if (gameConfig.customHealthBar?.overlayUrl) void preloadImage(gameConfig.customHealthBar.overlayUrl);
+    if (dad2Char?.imageUrl) void preloadImage(dad2Char.imageUrl);
+    if (dad2Char?.sparrowUrl) void preloadImage(dad2Char.sparrowUrl);
+    if (dad2Char?.iconUrl) void preloadImage(dad2Char.iconUrl);
+  }, [
+    dad2Char?.iconUrl,
+    dad2Char?.imageUrl,
+    dad2Char?.sparrowUrl,
+    song.healthBar?.imageUrl,
+    song.healthBar?.overlayUrl,
+    gameConfig.customHealthBar?.imageUrl,
+    gameConfig.customHealthBar?.overlayUrl,
+  ]);
 
   const keyToLaneMap = useMemo(() => {
     const map = new Map<string, number>();
@@ -625,11 +917,14 @@ export const PlayState: React.FC<PlayStateProps> = ({
     audioEngine.stopGameOverMusic();
     const s = stateRef.current;
     const spdOverride = prefsRef.current.scrollSpeedOverride ?? 0;
-    s.songTime = startAtMs;
-    s.scrollSpeed =
+    const initialSpd =
       spdOverride > 0
         ? spdOverride
         : (chart.speed || 2.0) * (gameConfigRef.current.globalScrollSpeedMult || 1);
+    s.songTime = startAtMs;
+    s.scrollSpeed = initialSpd;
+    s.targetScrollSpeed = initialSpd;
+    s.scrollSpeedLerpRate = 8;
     s.health = 1.0;
     s.displayHealth = 1.0;
     s.score = 0;
@@ -647,10 +942,29 @@ export const PlayState: React.FC<PlayStateProps> = ({
     s.bfPoseTimer = 0;
     s.bfPoseElapsed = 0;
     s.bfHoldTime = 0;
+    s.bfIsHolding = false;
+    s.bfHoldLooping = false;
+    s.bfHoldLoopElapsed = 0;
+    s.bfHoldBasePose = 'idle';
+    s.bfHoldNoteId = '';
     s.dadPose = 'idle';
     s.dadPoseTimer = 0;
     s.dadPoseElapsed = 0;
     s.dadHoldTime = 0;
+    s.dadIsHolding = false;
+    s.dadHoldLooping = false;
+    s.dadHoldLoopElapsed = 0;
+    s.dadHoldBasePose = 'idle';
+    s.dadHoldNoteId = '';
+    s.dad2Pose = 'idle';
+    s.dad2PoseTimer = 0;
+    s.dad2PoseElapsed = 0;
+    s.dad2HoldTime = 0;
+    s.dad2IsHolding = false;
+    s.dad2HoldLooping = false;
+    s.dad2HoldLoopElapsed = 0;
+    s.dad2HoldBasePose = 'idle';
+    s.dad2HoldNoteId = '';
     s.gfPose = 'idle';
     s.gfPoseTimer = 0;
     s.gfPoseElapsed = 0;
@@ -659,6 +973,10 @@ export const PlayState: React.FC<PlayStateProps> = ({
     s.companionPoseElapsed = 0;
     s.companionHoldTime = 0;
     s.companionIsHolding = false;
+    s.companionHoldLooping = false;
+    s.companionHoldLoopElapsed = 0;
+    s.companionHoldBasePose = 'idle';
+    s.currentBpm = chart.bpm;
     s.altAnimActive = false;
     s.camX = 0;
     s.camY = 0;
@@ -678,29 +996,47 @@ export const PlayState: React.FC<PlayStateProps> = ({
     s.oppReceptorGlow.fill(0);
     s.receptorScale.fill(1);
     s.oppReceptorScale.fill(1);
-    s.oppTapFlash.fill(false);
-    s.botplayTapFlash.fill(false);
+    s.oppConfirmTimers.fill(0);
+    s.botplayConfirmTimers.fill(0);
+    s.splashes = [];
+    s.splashRings = [];
+    s.spriteSplashes = [];
+    s.popups = [];
     s.hitNoteIds.clear();
     s.nextProcessIdx = 0;
     s.firstVisibleIdx = 0;
     s.activeSustains.clear();
     s.oppActiveSustains.clear();
+    s.opp2ActiveSustains.clear();
+    s.droppedSustainTimes.clear();
     s.triggeredEventIds.clear();
     s.lastStepTriggered = -1;
     s.punchTimesMs = [];
+    s.pendingPunches = buildPendingPunchesFromChart(chart.events, chart.bpm).map((pn) =>
+      startAtMs > 0 && pn.hitMs < startAtMs ? { ...pn, resolved: true } : pn
+    );
+    s.punchFlashTimer = 0;
+    s.eventBlackBarsCurrent = 0;
+    s.eventBlackBarsTarget = 0;
+    s.eventBlackBarsSpeed = 2.2;
+    dodgePromptActiveRef.current = false;
+    setDodgePromptActive(false);
     s.eventShakeTimer = 0;
     s.eventShakeIntensity = 0;
     s.bfCharOverride = null;
     s.dadCharOverride = null;
+    s.dad2CharOverride = null;
     s.gfCharOverride = null;
-    s.splashes = [];
-    s.splashRings = [];
+    s.stageOverride = null;
+    s.pendingNoteAnims = [];
+    s.cameoRevert = { bf: null, dad: null, dad2: null, gf: null };
     s.hitErrors = [];
-    s.popup = null;
     s.ended = false;
     s.countdownDone = startAtMs > 0;
     pausedRef.current = false;
     blueballedRef.current = false;
+    activePointersRef.current.clear();
+    setActiveHitboxLanes(Array.from({ length: keyCount }, () => false));
     setBlueballed(false);
     setPaused(false);
     setPauseDiffSubmenu(false);
@@ -761,14 +1097,16 @@ export const PlayState: React.FC<PlayStateProps> = ({
         if (s.camFollowLocked && ev.id.startsWith('psy_foc_')) return;
         s.camFollowLocked = false;
 
+        const isDad2Focus =
+          rawTarget === 'dad2' || rawTarget === 'opp2' || rawTarget === 'opponent2' || rawTarget === '3';
         const role: 'bf' | 'dad' | 'gf' =
           rawTarget === 'bf' || rawTarget === '0' || rawTarget === 'boyfriend' || rawTarget === 'player'
             ? 'bf'
             : rawTarget === 'gf' || rawTarget === '2' || rawTarget === 'girlfriend'
             ? 'gf'
             : 'dad';
-        const base = resolveStageCameraTarget(stage, role);
-        let extraX = 0;
+        const base = resolveStageCameraTarget(s.stageOverride || stage, role);
+        let extraX = isDad2Focus ? -90 : 0;
         let extraY = 0;
         let snapInstant = instant;
         if (ev.value2) {
@@ -837,10 +1175,22 @@ export const PlayState: React.FC<PlayStateProps> = ({
         const rawVal = parseFloat(ev.value1);
         if (!Number.isFinite(rawVal) || rawVal <= 0) return;
         const multGlobal = cfg.globalScrollSpeedMult || 1;
+        let nextSpd = rawVal * multGlobal;
+        let durSec = 0.35;
         if (ev.value2.startsWith('mult:')) {
-          s.scrollSpeed = (chart.speed || 2.0) * rawVal * multGlobal;
+          nextSpd = (chart.speed || 2.0) * rawVal * multGlobal;
+          const afterColon = parseFloat(ev.value2.slice(5));
+          if (Number.isFinite(afterColon) && afterColon >= 0) durSec = afterColon;
         } else {
-          s.scrollSpeed = rawVal * multGlobal;
+          const parsedDur = parseFloat(ev.value2.replace(/^dur:/i, ''));
+          if (Number.isFinite(parsedDur) && parsedDur >= 0) durSec = parsedDur;
+        }
+        s.targetScrollSpeed = nextSpd;
+        if (instant || durSec <= 0.02) {
+          s.scrollSpeed = nextSpd;
+          s.scrollSpeedLerpRate = 18;
+        } else {
+          s.scrollSpeedLerpRate = Math.max(1.2, 4.5 / Math.min(4, durSec));
         }
       } else if (ev.event === 'AltAnimation') {
         const v = ev.value1.trim().toLowerCase();
@@ -848,29 +1198,41 @@ export const PlayState: React.FC<PlayStateProps> = ({
         else if (v === 'true' || v === '1' || v === 'on') s.altAnimActive = true;
         else s.altAnimActive = !s.altAnimActive;
       } else if (ev.event === 'Hey!' && !instant) {
+        const activeBf = s.bfCharOverride || bfChar;
+        const activeDad = s.dadCharOverride || dadChar;
+        const activeGf = s.gfCharOverride || gfChar;
         const who = ev.value1.trim().toLowerCase();
         const dur = parseFloat(ev.value2) || 0.65;
         if (who !== 'gf') {
-          s.bfPose = hasCharAnim(bfChar, 'hey')
+          s.bfPose = hasCharAnim(activeBf, 'hey')
             ? 'hey'
-            : hasCharAnim(bfChar, 'cheer')
+            : hasCharAnim(activeBf, 'cheer')
             ? 'cheer'
             : 'singUP';
           s.bfPoseTimer = dur;
+          s.bfPoseDur = dur;
+          s.bfPoseElapsed = 0;
         }
         if (who === 'gf' || who === 'both' || who === 'all' || !who) {
-          s.gfPose = hasCharAnim(gfChar, 'cheer')
+          s.gfPose = hasCharAnim(activeGf, 'cheer')
             ? 'cheer'
-            : hasCharAnim(gfChar, 'hey')
+            : hasCharAnim(activeGf, 'hey')
             ? 'hey'
             : 'singUP';
           s.gfPoseTimer = dur;
+          s.gfPoseDur = dur;
+          s.gfPoseElapsed = 0;
         }
         if (who === 'dad' || who === 'both' || who === 'all') {
-          s.dadPose = hasCharAnim(dadChar, 'hey') ? 'hey' : 'singUP';
+          s.dadPose = hasCharAnim(activeDad, 'hey') ? 'hey' : 'singUP';
           s.dadPoseTimer = dur;
+          s.dadPoseDur = dur;
+          s.dadPoseElapsed = 0;
         }
       } else if (ev.event === 'PlayAnimation' && !instant) {
+        const activeBf = s.bfCharOverride || bfChar;
+        const activeDad = s.dadCharOverride || dadChar;
+        const activeGf = s.gfCharOverride || gfChar;
         const rawV1 = ev.value1.trim();
         const rawV2 = ev.value2.trim();
         const v1Lower = rawV1.toLowerCase();
@@ -890,60 +1252,43 @@ export const PlayState: React.FC<PlayStateProps> = ({
         if (animName) {
           if (targetHint === 'bf' || targetHint === 'boyfriend' || targetHint === '1') {
             s.bfPose = animName;
-            s.bfPoseTimer = getAnimDurationSec(s.bfCharOverride || bfChar, animName, 0.6);
+            s.bfPoseTimer = getAnimDurationSec(activeBf, animName, 0.6);
+            s.bfPoseDur = s.bfPoseTimer;
+            s.bfPoseElapsed = 0;
           } else if (targetHint === 'gf' || targetHint === 'girlfriend' || targetHint === '2') {
             s.gfPose = animName;
-            s.gfPoseTimer = getAnimDurationSec(s.gfCharOverride || gfChar, animName, 0.6);
+            s.gfPoseTimer = getAnimDurationSec(activeGf, animName, 0.6);
+            s.gfPoseDur = s.gfPoseTimer;
+            s.gfPoseElapsed = 0;
           } else {
             s.dadPose = animName;
-            s.dadPoseTimer = getAnimDurationSec(s.dadCharOverride || dadChar, animName, 0.6);
+            s.dadPoseTimer = getAnimDurationSec(activeDad, animName, 0.6);
+            s.dadPoseDur = s.dadPoseTimer;
+            s.dadPoseElapsed = 0;
           }
         }
       } else {
         const evLower = ev.event.trim().toLowerCase();
-        if (evLower === 'punch' || evLower === 'punch!' || evLower === 'matt punch' || evLower === 'boxing punch' || evLower === 'punch mechanic') {
-          if (instant) return;
-          const activeDad = s.dadCharOverride || dadChar;
-          const activeBf = s.bfCharOverride || bfChar;
-          const dadAnim = hasCharAnim(activeDad, 'punch')
-            ? 'punch'
-            : hasCharAnim(activeDad, 'attack')
-            ? 'attack'
-            : 'singRIGHT';
-          const bfAnim = hasCharAnim(activeBf, 'dodge')
-            ? 'dodge'
-            : hasCharAnim(activeBf, 'hey')
-            ? 'hey'
-            : 'singUP';
-          s.dadPose = dadAnim;
-          s.dadPoseTimer = getAnimDurationSec(activeDad, dadAnim, 0.42);
-          s.dadPoseDur = s.dadPoseTimer;
-          s.dadPoseElapsed = 0;
-          s.bfPose = bfAnim;
-          s.bfPoseTimer = getAnimDurationSec(activeBf, bfAnim, 0.42);
-          s.bfPoseDur = s.bfPoseTimer;
-          s.bfPoseElapsed = 0;
-          s.camZoom += 0.055;
-          s.hudZoom += 0.065;
-          s.eventShakeTimer = 0.24;
-          s.eventShakeIntensity = 13;
-          audioEngine.playNoteSfx('shoot');
-          s.popup = {
-            text: 'PUNCH!',
-            color: '#F43F5E',
-            combo: s.combo,
-            life: 0.55,
-          };
-
-          const rawCount = Math.round(parseFloat(ev.value1) || 1);
-          const count = Math.max(1, Math.min(12, rawCount));
-          const beatGap = Math.max(0.25, Math.min(4, parseFloat(ev.value2) || 1));
-          if (count > 1) {
-            const stepIntervalMs = ((60 / Math.max(40, chart.bpm || 120)) * 1000) * beatGap;
-            for (let k = 1; k < count; k++) {
-              s.punchTimesMs.push(ev.time + k * stepIntervalMs);
+        if (isPunchEventName(ev.event)) {
+          // Punch / Space-to-Dodge events are pre-scheduled into s.pendingPunches with lead-in telegraph
+          // so players actually have time to hit Space (or tap DODGE on mobile).
+          return;
+        } else if (isBlackBarsEventName(ev.event)) {
+          const v1Raw = ev.value1.trim().toLowerCase();
+          let target = 0.85;
+          if (v1Raw === '0' || v1Raw === 'off' || v1Raw === 'false' || v1Raw === 'hide' || v1Raw === 'none') {
+            target = 0;
+          } else if (v1Raw !== '') {
+            const num = parseFloat(v1Raw);
+            if (Number.isFinite(num)) {
+              target = num > 1 ? Math.max(0, Math.min(1, num / 115)) : Math.max(0, Math.min(1, num));
             }
-            s.punchTimesMs.sort((a, b) => a - b);
+          }
+          const fadeSec = Math.max(0.05, Math.min(5, parseFloat(ev.value2) || 0.45));
+          s.eventBlackBarsTarget = target;
+          s.eventBlackBarsSpeed = 1 / fadeSec;
+          if (instant) {
+            s.eventBlackBarsCurrent = target;
           }
         } else if (evLower === 'screen shake' || evLower === 'camshake' || evLower === 'camera shake') {
           if (instant) return;
@@ -956,7 +1301,7 @@ export const PlayState: React.FC<PlayStateProps> = ({
             : Math.abs(parseFloat(ev.value1) || 12);
           s.eventShakeTimer = durSec;
           s.eventShakeIntensity = rawInt <= 0.5 ? Math.max(4, Math.min(44, rawInt * 720)) : Math.min(54, rawInt);
-        } else if (evLower === 'change character' || evLower === 'changecharacter' || evLower === 'swap character') {
+        } else if (evLower === 'change character' || evLower === 'changecharacter' || evLower === 'swap character' || evLower === 'swap char' || evLower === 'set character') {
           const slotHint = ev.value1.trim().toLowerCase();
           const targetId = ev.value2.trim().toLowerCase();
           if (!targetId) return;
@@ -970,15 +1315,37 @@ export const PlayState: React.FC<PlayStateProps> = ({
           if (nextChar.iconUrl) void preloadImage(nextChar.iconUrl);
           if (slotHint === 'bf' || slotHint === 'boyfriend' || slotHint === '0' || slotHint === 'player') {
             s.bfCharOverride = nextChar;
+            s.cameoRevert.bf = null;
           } else if (slotHint === 'gf' || slotHint === 'girlfriend' || slotHint === '2') {
             s.gfCharOverride = nextChar;
+            s.cameoRevert.gf = null;
+          } else if (slotHint === 'dad2' || slotHint === 'opponent2' || slotHint === 'opp2' || slotHint === '3') {
+            s.dad2CharOverride = nextChar;
+            s.cameoRevert.dad2 = null;
           } else {
             s.dadCharOverride = nextChar;
+            s.cameoRevert.dad = null;
+          }
+        } else if (evLower === 'change stage' || evLower === 'changestage' || evLower === 'swap stage' || evLower === 'set stage' || evLower === 'bg change' || evLower === 'change bg') {
+          const stageHint = (ev.value1 || ev.value2).trim().toLowerCase();
+          if (!stageHint) return;
+          const nextStage =
+            stages.find((st) => st.id.toLowerCase() === stageHint) ||
+            stages.find((st) => st.name.toLowerCase() === stageHint) ||
+            stages.find((st) => st.id.toLowerCase().includes(stageHint));
+          if (!nextStage) return;
+          nextStage.layers.forEach((layer) => {
+            if (layer.imageUrl) void preloadImage(layer.imageUrl);
+          });
+          s.stageOverride = nextStage;
+          s.baseCamZoom = nextStage.cameraZoom || 0.94;
+          if (instant) {
+            s.camZoom = s.baseCamZoom;
           }
         }
       }
     },
-    [bfChar, characters, chart, dadChar, getAnimDurationSec, gfChar, hasCharAnim, stage]
+    [bfChar, characters, chart, dadChar, getAnimDurationSec, gfChar, hasCharAnim, stage, stages]
   );
 
   const skipIntro = useCallback(() => {
@@ -1023,15 +1390,16 @@ export const PlayState: React.FC<PlayStateProps> = ({
   }, [gameOverPhase, restartSong]);
 
   const pauseMenuItems = useMemo(() => {
-    if (pauseNoteStyleSubmenu && song.availableNoteStyles && song.availableNoteStyles.length > 1) {
+    const normalNoteStyles = filterNormalNoteStyles(song.availableNoteStyles);
+    if (pauseNoteStyleSubmenu && normalNoteStyles.length >= 1) {
       const curStyleId =
         song.selectedNoteStyleId ||
         (song.noteSheet
-          ? song.availableNoteStyles.find((st) => st.sheet.imageUrl === song.noteSheet?.imageUrl)?.id ||
-            song.availableNoteStyles[0].id
+          ? normalNoteStyles.find((st) => st.sheet.imageUrl === song.noteSheet?.imageUrl)?.id ||
+            normalNoteStyles[0].id
           : 'engine');
       return [
-        ...song.availableNoteStyles.map((st) => ({
+        ...normalNoteStyles.map((st) => ({
           id: `style_${st.id}`,
           label: st.name.toUpperCase(),
           badge: st.id === curStyleId ? 'CURRENT' : '',
@@ -1125,12 +1493,12 @@ export const PlayState: React.FC<PlayStateProps> = ({
       });
     }
 
-    if (onSelectNoteStyle && song.availableNoteStyles && song.availableNoteStyles.length > 1) {
+    if (onSelectNoteStyle && normalNoteStyles.length >= 1) {
       const curName =
         song.selectedNoteStyleId === 'engine'
           ? prefs.noteSkin
-          : song.availableNoteStyles.find((st) => st.id === song.selectedNoteStyleId)?.name ||
-            song.availableNoteStyles[0]?.name ||
+          : normalNoteStyles.find((st) => st.id === song.selectedNoteStyleId)?.name ||
+            normalNoteStyles[0]?.name ||
             'CUSTOM';
       items.push({
         id: 'change_note_style',
@@ -1177,6 +1545,19 @@ export const PlayState: React.FC<PlayStateProps> = ({
       }
     );
 
+    if (isTouchDevice || prefs.mobileHitboxes === 'on') {
+      const curStyle = prefs.mobileHitboxStyle || 'psych';
+      items.push({
+        id: 'hitbox_style',
+        label: 'HITBOX STYLE',
+        badge: curStyle === 'fnf_mobile' ? 'FNF MOBILE' : 'PSYCH',
+        action: () =>
+          onUpdatePrefs({
+            mobileHitboxStyle: curStyle === 'fnf_mobile' ? 'psych' : 'fnf_mobile',
+          }),
+      });
+    }
+
     if (onOpenInStudio) {
       items.push({
         id: 'studio',
@@ -1205,6 +1586,7 @@ export const PlayState: React.FC<PlayStateProps> = ({
   }, [
     availableDifficulties,
     difficulty,
+    isTouchDevice,
     onChangeDifficulty,
     onExit,
     onOpenInStudio,
@@ -1297,46 +1679,85 @@ export const PlayState: React.FC<PlayStateProps> = ({
       if (!destChar) return;
 
       const resolvedPose = resolveLinkedActionPose(destChar, sourcePose, poseIdx, action, customAnim);
-      const dur = isHoldRefresh ? 0.25 : Math.max(0.35, getAnimDurationSec(destChar, resolvedPose, 0.45));
+      const naturalDur = Math.max(0.12, getAnimDurationSec(destChar, resolvedPose, 0.42));
+      const releaseHold = getSingReleaseHoldSec(s.currentBpm || chart.bpm);
+      const targetTimer = Math.max(naturalDur, releaseHold);
 
       if (destSlot === 'dad') {
-        if (!isHoldRefresh || s.dadPose !== resolvedPose) s.dadPoseElapsed = 0;
-        s.dadPose = resolvedPose;
-        s.dadPoseDur = dur;
-        s.dadPoseTimer = Math.max(s.dadPoseTimer, dur);
+        const sameHold = isHoldRefresh && (s.dadHoldBasePose === resolvedPose || s.dadPose === resolvedPose);
+        if (!sameHold) {
+          s.dadPose = resolvedPose;
+          s.dadHoldBasePose = resolvedPose;
+          s.dadPoseDur = naturalDur;
+          s.dadPoseElapsed = 0;
+          s.dadHoldLooping = false;
+          s.dadHoldLoopElapsed = 0;
+        }
+        s.dadIsHolding = isHoldRefresh;
+        s.dadPoseTimer = Math.max(s.dadPoseTimer, isHoldRefresh ? releaseHold : targetTimer);
       } else if (destSlot === 'gf') {
-        if (!isHoldRefresh || s.gfPose !== resolvedPose) s.gfPoseElapsed = 0;
-        s.gfPose = resolvedPose;
-        s.gfPoseDur = dur;
-        s.gfPoseTimer = Math.max(s.gfPoseTimer, dur);
+        if (!isHoldRefresh || s.gfPose !== resolvedPose) {
+          s.gfPoseElapsed = 0;
+          s.gfPose = resolvedPose;
+          s.gfPoseDur = naturalDur;
+        }
+        s.gfPoseTimer = Math.max(s.gfPoseTimer, isHoldRefresh ? releaseHold : targetTimer);
       } else if (destSlot === 'bf') {
-        if (!isHoldRefresh || s.bfPose !== resolvedPose) s.bfPoseElapsed = 0;
-        s.bfPose = resolvedPose;
-        s.bfPoseDur = dur;
-        s.bfPoseTimer = Math.max(s.bfPoseTimer, dur);
+        const sameHold = isHoldRefresh && (s.bfHoldBasePose === resolvedPose || s.bfPose === resolvedPose);
+        if (!sameHold) {
+          s.bfPose = resolvedPose;
+          s.bfHoldBasePose = resolvedPose;
+          s.bfPoseDur = naturalDur;
+          s.bfPoseElapsed = 0;
+          s.bfHoldLooping = false;
+          s.bfHoldLoopElapsed = 0;
+        }
+        s.bfIsHolding = isHoldRefresh;
+        s.bfPoseTimer = Math.max(s.bfPoseTimer, isHoldRefresh ? releaseHold : targetTimer);
       } else {
-        if (!isHoldRefresh || s.companionPose !== resolvedPose) s.companionPoseElapsed = 0;
-        s.companionPose = resolvedPose;
-        s.companionPoseDur = dur;
-        s.companionPoseTimer = Math.max(s.companionPoseTimer, dur);
+        const sameHold =
+          isHoldRefresh &&
+          (s.companionHoldBasePose === resolvedPose || s.companionPose === resolvedPose);
+        if (!sameHold) {
+          s.companionPose = resolvedPose;
+          s.companionHoldBasePose = resolvedPose;
+          s.companionPoseDur = naturalDur;
+          s.companionPoseElapsed = 0;
+          s.companionHoldLooping = false;
+          s.companionHoldLoopElapsed = 0;
+        }
         s.companionIsHolding = isHoldRefresh;
+        s.companionPoseTimer = Math.max(s.companionPoseTimer, isHoldRefresh ? releaseHold : targetTimer);
       }
     },
-    [bfChar, characters, dadChar, extraCompanionInfo, gfChar]
+    [bfChar, characters, chart.bpm, dadChar, extraCompanionInfo, gfChar]
   );
 
   const triggerCharCustomAnim = useCallback(
     (target: NoteCharTarget, anim: string, fallbackPoseIdx: number, useAlt: boolean) => {
       if (!target || target === 'none') return;
+      const activeBf = stateRef.current.bfCharOverride || bfChar;
+      const activeDad = stateRef.current.dadCharOverride || dadChar;
+      const activeDad2 = stateRef.current.dad2CharOverride || dad2Char;
+      const activeGf = stateRef.current.gfCharOverride || gfChar;
       const s = stateRef.current;
       const tLower = target.toLowerCase();
-      const slot: 'bf' | 'dad' | 'gf' =
-        target === 'dad' || tLower === dadChar.id.toLowerCase()
+      const slot: 'bf' | 'dad' | 'dad2' | 'gf' =
+        target === 'dad2' || (activeDad2 && tLower === activeDad2.id.toLowerCase())
+          ? 'dad2'
+          : target === 'dad' || tLower === activeDad.id.toLowerCase()
           ? 'dad'
-          : target === 'gf' || tLower === gfChar.id.toLowerCase()
+          : target === 'gf' || tLower === activeGf.id.toLowerCase()
           ? 'gf'
           : 'bf';
-      const charObj = slot === 'bf' ? bfChar : slot === 'dad' ? dadChar : gfChar;
+      const charObj =
+        slot === 'bf'
+          ? activeBf
+          : slot === 'dad2'
+          ? activeDad2 || activeDad
+          : slot === 'dad'
+          ? activeDad
+          : activeGf;
       let resolved: CharacterPose;
       if (!anim || anim === '-alt') {
         resolved = resolveSingPose(charObj, fallbackPoseIdx, useAlt || anim === '-alt');
@@ -1355,6 +1776,11 @@ export const PlayState: React.FC<PlayStateProps> = ({
           ? 'sing'
           : 'custom';
         fireLinkedReaction('bf', resolved, fallbackPoseIdx, kind);
+      } else if (slot === 'dad2') {
+        s.dad2Pose = resolved;
+        s.dad2PoseTimer = dur;
+        s.dad2PoseDur = dur;
+        s.dad2PoseElapsed = 0;
       } else if (slot === 'dad') {
         s.dadPose = resolved;
         s.dadPoseTimer = dur;
@@ -1373,7 +1799,40 @@ export const PlayState: React.FC<PlayStateProps> = ({
         s.gfPoseElapsed = 0;
       }
     },
-    [bfChar, dadChar, fireLinkedReaction, gfChar]
+    [bfChar, dad2Char, dadChar, fireLinkedReaction, gfChar]
+  );
+
+  const runNoteExtraAnims = useCallback(
+    (steps: NoteAnimStep[] | undefined, fallbackPoseIdx: number, useAlt: boolean) => {
+      if (!steps || steps.length === 0) return;
+      const s = stateRef.current;
+      let runningDelay = 0;
+      for (const st of steps) {
+        if (!st || st.target === 'none') continue;
+        const stepDelay = Math.max(0, Number(st.delayMs) || 0);
+        runningDelay += stepDelay;
+        if (st.characterId) {
+          const cid = st.characterId.toLowerCase();
+          const cameo =
+            characters.find((c) => c.id.toLowerCase() === cid) ||
+            characters.find((c) => c.name.toLowerCase() === cid);
+          if (cameo) {
+            if (cameo.imageUrl) void preloadImage(cameo.imageUrl);
+            if (cameo.sparrowUrl) void preloadImage(cameo.sparrowUrl);
+          }
+        }
+        s.pendingNoteAnims.push({
+          runAtMs: s.songTime + runningDelay,
+          target: st.target,
+          characterId: st.characterId,
+          anim: st.anim || '',
+          cameoHoldMs: st.cameoHoldMs,
+          fallbackPoseIdx,
+          useAlt,
+        });
+      }
+    },
+    [characters]
   );
 
   const registerJudgement = useCallback(
@@ -1381,9 +1840,35 @@ export const PlayState: React.FC<PlayStateProps> = ({
       const s = stateRef.current;
       const p = prefsRef.current;
       const cfg = gameConfigRef.current;
+      const activeBf = s.bfCharOverride || bfChar;
+      const activeDad = s.dadCharOverride || dadChar;
+      const activeGf = s.gfCharOverride || gfChar;
       const spec = laneSpecs[lane % laneSpecs.length] || laneSpecs[0];
       const poseIdx = spec.poseIdx;
       const nt = note ? resolveNoteTypeConfig(note, noteTypeMap) : undefined;
+
+      const pushFloatingPopup = (
+        text: string,
+        color: string,
+        combo: number,
+        diff?: number,
+        isMilestone?: boolean
+      ) => {
+        s.popups.push({
+          text,
+          color,
+          combo,
+          life: 0.72,
+          maxLife: 0.72,
+          x: 1280 * 0.52 + (Math.random() - 0.5) * 26,
+          y: 306 + (Math.random() - 0.5) * 10,
+          vx: (Math.random() - 0.5) * 30,
+          vy: -155 - Math.random() * 25,
+          msDiff: diff,
+          isMilestone,
+        });
+        if (s.popups.length > 6) s.popups.shift();
+      };
 
       s.judgements[judgement]++;
       s.totalJudged++;
@@ -1400,13 +1885,13 @@ export const PlayState: React.FC<PlayStateProps> = ({
           } else {
             const missPose = MISS_POSE_FOR_LANE[poseIdx];
             const mLower = mTarget.toLowerCase();
-            if (mTarget === 'dad' || mLower === dadChar.id.toLowerCase()) {
+            if (mTarget === 'dad' || mLower === activeDad.id.toLowerCase()) {
               s.dadPose = missPose;
               s.dadPoseTimer = 0.45;
               s.dadPoseDur = 0.45;
               s.dadPoseElapsed = 0;
               fireLinkedReaction('dad', missPose, poseIdx, 'miss');
-            } else if (mTarget === 'gf' || mLower === gfChar.id.toLowerCase()) {
+            } else if (mTarget === 'gf' || mLower === activeGf.id.toLowerCase()) {
               s.gfPose = missPose;
               s.gfPoseTimer = 0.45;
               s.gfPoseDur = 0.45;
@@ -1420,18 +1905,20 @@ export const PlayState: React.FC<PlayStateProps> = ({
             }
           }
         }
+        if (nt?.missExtraAnims?.length) {
+          runNoteExtraAnims(nt.missExtraAnims, poseIdx, false);
+        }
         if (nt?.missSfx && nt.missSfx !== 'none') {
           audioEngine.playNoteSfx(nt.missSfx);
         } else {
           audioEngine.playMissSqueak();
         }
         audioEngine.setVoicesMuted(true);
-        s.popup = {
-          text: nt && nt.missAction === 'damage' ? `${nt.name.toUpperCase()}!` : cfg.judgementLabels.MISS,
-          color: cfg.judgementColors.MISS,
-          combo: 0,
-          life: 0.75,
-        };
+        pushFloatingPopup(
+          nt && nt.missAction === 'damage' ? `${nt.name.toUpperCase()}!` : cfg.judgementLabels.MISS,
+          cfg.judgementColors.MISS,
+          0
+        );
         if ((s.health <= 0 || p.suddenDeath) && !p.practiceMode && !p.botplay) {
           s.health = 0;
           triggerBlueballed();
@@ -1445,12 +1932,22 @@ export const PlayState: React.FC<PlayStateProps> = ({
       s.peakNps = Math.max(s.peakNps, s.recentHitTimestamps.length);
 
       audioEngine.setVoicesMuted(false);
+      let isMilestone = false;
       if (nt?.hitBreaksCombo) {
         s.combo = 0;
         s.misses++;
       } else {
         s.combo++;
         s.maxCombo = Math.max(s.maxCombo, s.combo);
+        if (s.combo > 0 && s.combo % 50 === 0) {
+          isMilestone = true;
+          if (hasCharAnim(activeGf, 'cheer') || hasCharAnim(activeGf, 'hey')) {
+            s.gfPose = hasCharAnim(activeGf, 'cheer') ? 'cheer' : 'hey';
+            s.gfPoseTimer = 0.65;
+            s.gfPoseDur = 0.65;
+            s.gfPoseElapsed = 0;
+          }
+        }
       }
 
       if (nt && nt.hitCharTarget !== 'none') {
@@ -1461,12 +1958,23 @@ export const PlayState: React.FC<PlayStateProps> = ({
           Boolean(note?.altAnim || s.altAnimActive)
         );
       } else if (!nt) {
-        const pose = resolveSingPose(bfChar, poseIdx, Boolean(note?.altAnim || s.altAnimActive));
+        const pose = resolveSingPose(activeBf, poseIdx, Boolean(note?.altAnim || s.altAnimActive));
+        const naturalDur = getAnimDurationSec(activeBf, pose, 0.36);
+        const releaseHold = getSingReleaseHoldSec(s.currentBpm || chart.bpm);
         s.bfPose = pose;
-        s.bfPoseTimer = 0.38;
-        s.bfPoseDur = 0.38;
+        s.bfHoldBasePose = pose;
+        s.bfPoseDur = naturalDur;
+        s.bfPoseTimer = Math.max(naturalDur, releaseHold);
         s.bfPoseElapsed = 0;
-        fireLinkedReaction('bf', pose, poseIdx, 'sing');
+        s.bfHoldLooping = false;
+        s.bfHoldLoopElapsed = 0;
+        s.bfHoldTime = 0;
+        s.bfIsHolding = Boolean(note && note.sustainLength > 40);
+        s.bfHoldNoteId = note && note.sustainLength > 40 ? note.id : '';
+        fireLinkedReaction('bf', pose, poseIdx, 'sing', s.bfIsHolding);
+      }
+      if (nt?.hitExtraAnims?.length) {
+        runNoteExtraAnims(nt.hitExtraAnims, poseIdx, Boolean(note?.altAnim || s.altAnimActive));
       }
       s.receptorGlow[lane] = 1;
       s.receptorScale[lane] = 1.16;
@@ -1492,7 +2000,7 @@ export const PlayState: React.FC<PlayStateProps> = ({
         nt && nt.id !== 'normal' ? nt.hitHealthDelta : info.hp;
       const minClamp = nt && nt.id !== 'normal' && customHpDelta < 0 ? 0 : 0.05;
       s.health = Math.min(2, Math.max(minClamp, s.health + customHpDelta));
-      s.popup = { text: jLabel, color: jColor, combo: s.combo, life: 0.75, msDiff };
+      pushFloatingPopup(jLabel, jColor, s.combo, msDiff, isMilestone);
       if (s.health <= 0 && !p.practiceMode && !p.botplay) {
         triggerBlueballed();
         return;
@@ -1530,32 +2038,45 @@ export const PlayState: React.FC<PlayStateProps> = ({
         const strumY = p.downscroll ? 585 : 115;
         const nx = layout.playerStartX + lane * layout.laneWidth;
         const laneColor = spec.color || '#38BDF8';
-        s.splashRings.push({
-          x: nx,
-          y: strumY,
-          radius: layout.noteSize * 0.25,
-          maxRadius: layout.noteSize * 0.95,
-          life: 0.28,
-          maxLife: 0.28,
-          color: laneColor,
-        });
-        for (let i = 0; i < 10; i++) {
-          const ang = (Math.PI * 2 * i) / 10 + Math.random() * 0.4;
-          const spd = 110 + Math.random() * 180;
-          s.splashes.push({
+        if (splashSheetRef.current) {
+          s.spriteSplashes.push({
+            lane,
             x: nx,
             y: strumY,
-            vx: Math.cos(ang) * spd,
-            vy: Math.sin(ang) * spd,
-            life: 0.34,
-            maxLife: 0.34,
-            color: laneColor,
-            size: 5.5 + Math.random() * 5,
+            poseIdx: spec.poseIdx,
+            life: 0.28,
+            maxLife: 0.28,
+            noteSize: layout.noteSize,
           });
+          if (s.spriteSplashes.length > 24) s.spriteSplashes.shift();
+        } else {
+          s.splashRings.push({
+            x: nx,
+            y: strumY,
+            radius: layout.noteSize * 0.25,
+            maxRadius: layout.noteSize * 0.95,
+            life: 0.28,
+            maxLife: 0.28,
+            color: laneColor,
+          });
+          for (let i = 0; i < 10; i++) {
+            const ang = (Math.PI * 2 * i) / 10 + Math.random() * 0.4;
+            const spd = 110 + Math.random() * 180;
+            s.splashes.push({
+              x: nx,
+              y: strumY,
+              vx: Math.cos(ang) * spd,
+              vy: Math.sin(ang) * spd,
+              life: 0.34,
+              maxLife: 0.34,
+              color: laneColor,
+              size: 5.5 + Math.random() * 5,
+            });
+          }
         }
       }
     },
-    [bfChar, keyCount, laneSpecs, noteTypeMap, song.synthPreset, song.voicesBuffer, triggerBlueballed, triggerCharCustomAnim]
+    [bfChar, dadChar, fireLinkedReaction, gfChar, keyCount, laneSpecs, noteTypeMap, runNoteExtraAnims, song.synthPreset, song.voicesBuffer, triggerBlueballed, triggerCharCustomAnim]
   );
 
   const handleLanePress = useCallback(
@@ -1606,7 +2127,12 @@ export const PlayState: React.FC<PlayStateProps> = ({
             bestHazard = { note: n, nt, diff: absDiff };
           }
         } else if (absDiff <= win.SHIT) {
-          if (!bestNormal || n.strumTime < bestNormal.strumTime - 15 || absDiff < bestAbsDiff) {
+          // Always lock onto the earliest unhit note in a jack stream unless notes overlap within 8ms
+          if (
+            !bestNormal ||
+            n.strumTime < bestNormal.strumTime - 8 ||
+            (Math.abs(n.strumTime - bestNormal.strumTime) <= 8 && absDiff < bestAbsDiff)
+          ) {
             bestNormal = n;
             bestAbsDiff = absDiff;
             signedDiff = rawDiff;
@@ -1660,12 +2186,18 @@ export const PlayState: React.FC<PlayStateProps> = ({
           s.flashAlpha = 0.48;
         }
         audioEngine.setVoicesMuted(true);
-        s.popup = {
+        s.popups.push({
           text: `${hNt.name.toUpperCase()}!`,
           color: hNt.fillColor || '#EF4444',
           combo: 0,
-          life: 0.75,
-        };
+          life: 0.72,
+          maxLife: 0.72,
+          x: 1280 * 0.52 + (Math.random() - 0.5) * 24,
+          y: 306,
+          vx: (Math.random() - 0.5) * 24,
+          vy: -145,
+        });
+        if (s.popups.length > 6) s.popups.shift();
         if (s.health <= 0 && !p.practiceMode) {
           triggerBlueballed();
         }
@@ -1689,8 +2221,86 @@ export const PlayState: React.FC<PlayStateProps> = ({
   const handleLaneReleaseRef = useRef(handleLaneRelease);
   handleLaneReleaseRef.current = handleLaneRelease;
 
-  // FNF Pause & Blueballed music lifecycle
+  const [activeHitboxLanes, setActiveHitboxLanes] = useState<boolean[]>(() =>
+    Array.from({ length: keyCount }, () => false)
+  );
+  const hitboxDownRef = useRef<boolean[]>(Array.from({ length: keyCount }, () => false));
+
   useEffect(() => {
+    const empty = Array.from({ length: keyCount }, () => false);
+    hitboxDownRef.current = empty;
+    setActiveHitboxLanes(empty);
+    activePointersRef.current.clear();
+  }, [keyCount]);
+
+  useEffect(() => {
+    const updateTouch = () => {
+      setIsTouchDevice(
+        window.matchMedia?.('(pointer: coarse)').matches ||
+          navigator.maxTouchPoints > 0 ||
+          /Android|iPhone|iPad|iPod|Mobile|Tablet/i.test(navigator.userAgent)
+      );
+    };
+    const onFirstTouch = () => setIsTouchDevice(true);
+    window.addEventListener('touchstart', onFirstTouch, { passive: true, once: true });
+    window.addEventListener('resize', updateTouch);
+    return () => {
+      window.removeEventListener('touchstart', onFirstTouch);
+      window.removeEventListener('resize', updateTouch);
+    };
+  }, []);
+
+  const syncHitboxPointers = useCallback(
+    (eventTimeStamp?: number) => {
+      const counts = Array.from({ length: keyCount }, () => 0);
+      activePointersRef.current.forEach((lane) => {
+        if (lane >= 0 && lane < keyCount) counts[lane]++;
+      });
+      const prev = hitboxDownRef.current;
+      let changed = prev.length !== keyCount;
+      const next = Array.from({ length: keyCount }, (_, lane) => {
+        const isDown = counts[lane] > 0;
+        const wasDown = Boolean(prev[lane]);
+        if (isDown && !wasDown) {
+          handleLanePressRef.current(lane, eventTimeStamp);
+          changed = true;
+        } else if (!isDown && wasDown) {
+          handleLaneReleaseRef.current(lane);
+          changed = true;
+        }
+        return isDown;
+      });
+      if (changed) {
+        hitboxDownRef.current = next;
+        setActiveHitboxLanes(next);
+      }
+    },
+    [keyCount]
+  );
+
+  const laneFromPointerX = useCallback(
+    (clientX: number): number => {
+      const el = hitboxOverlayRef.current;
+      if (!el) return 0;
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0) return 0;
+      const ratio = (clientX - rect.left) / rect.width;
+      return Math.max(0, Math.min(keyCount - 1, Math.floor(ratio * keyCount)));
+    },
+    [keyCount]
+  );
+
+  const clearHitboxPointers = useCallback(() => {
+    if (activePointersRef.current.size === 0) return;
+    activePointersRef.current.clear();
+    syncHitboxPointers();
+  }, [syncHitboxPointers]);
+
+  // FNF Pause & Blueballed music lifecycle + auto-pause when tab is hidden
+  useEffect(() => {
+    if (paused || blueballed) {
+      clearHitboxPointers();
+    }
     if (paused && !blueballed) {
       setPauseIdx(0);
       setPauseDiffSubmenu(false);
@@ -1699,7 +2309,26 @@ export const PlayState: React.FC<PlayStateProps> = ({
     } else {
       audioEngine.stopPauseMusic();
     }
-  }, [blueballed, paused]);
+  }, [blueballed, clearHitboxPointers, paused]);
+
+  useEffect(() => {
+    const onVisibilityChange = () => {
+      const s = stateRef.current;
+      if (
+        document.hidden &&
+        !pausedRef.current &&
+        !blueballedRef.current &&
+        !s.ended &&
+        s.countdownDone &&
+        !isPlaytest
+      ) {
+        audioEngine.stopStems();
+        setPaused(true);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+  }, [isPlaytest]);
 
   useEffect(() => {
     if (!blueballed) {
@@ -1786,6 +2415,67 @@ export const PlayState: React.FC<PlayStateProps> = ({
     };
   }, []);
 
+  const triggerSpaceDodge = useCallback((): boolean => {
+    const s = stateRef.current;
+    if (pausedRef.current || blueballedRef.current || s.ended || !s.countdownDone) return false;
+    const hitIdx = s.pendingPunches.findIndex(
+      (pn) => !pn.resolved && s.songTime >= pn.hitMs - pn.telegraphMs - 140 && s.songTime <= pn.hitMs + 200
+    );
+    if (hitIdx < 0) return false;
+    const pn = s.pendingPunches[hitIdx];
+    pn.dodged = true;
+    pn.resolved = true;
+    const activeDad = s.dadCharOverride || dadChar;
+    const activeBf = s.bfCharOverride || bfChar;
+    const dadAnim = hasCharAnim(activeDad, 'punch')
+      ? 'punch'
+      : hasCharAnim(activeDad, 'attack')
+      ? 'attack'
+      : hitIdx % 2 === 0
+      ? 'singRIGHT'
+      : 'singLEFT';
+    const bfAnim = hasCharAnim(activeBf, 'dodge')
+      ? 'dodge'
+      : hasCharAnim(activeBf, 'hey')
+      ? 'hey'
+      : 'singUP';
+    s.dadPose = dadAnim;
+    s.dadPoseTimer = getAnimDurationSec(activeDad, dadAnim, 0.42);
+    s.dadPoseDur = s.dadPoseTimer;
+    s.dadPoseElapsed = 0;
+    s.bfPose = bfAnim;
+    s.bfPoseTimer = getAnimDurationSec(activeBf, bfAnim, 0.45);
+    s.bfPoseDur = s.bfPoseTimer;
+    s.bfPoseElapsed = 0;
+    s.score += 250;
+    s.health = Math.min(2, s.health + 0.04);
+    s.camZoom += 0.05;
+    s.hudZoom += 0.055;
+    s.eventShakeTimer = 0.2;
+    s.eventShakeIntensity = 12;
+    audioEngine.playNoteSfx('shoot');
+    s.popups.push({
+      text: 'DODGED!',
+      color: '#38BDF8',
+      combo: s.combo,
+      life: 0.55,
+      maxLife: 0.55,
+      x: 1280 * 0.52 + (Math.random() - 0.5) * 28,
+      y: 290,
+      vx: (Math.random() - 0.5) * 22,
+      vy: -135,
+    });
+    if (s.popups.length > 6) s.popups.shift();
+    const stillActive = s.pendingPunches.some(
+      (p2) => !p2.resolved && s.songTime >= p2.hitMs - p2.telegraphMs && s.songTime <= p2.hitMs + 200
+    );
+    if (stillActive !== dodgePromptActiveRef.current) {
+      dodgePromptActiveRef.current = stillActive;
+      setDodgePromptActive(stillActive);
+    }
+    return true;
+  }, [bfChar, dadChar]);
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.repeat) return;
@@ -1861,6 +2551,10 @@ export const PlayState: React.FC<PlayStateProps> = ({
 
       if (e.code === 'Space') {
         const s = stateRef.current;
+        if (s.countdownDone && triggerSpaceDodge()) {
+          e.preventDefault();
+          return;
+        }
         if (
           s.countdownDone &&
           Number.isFinite(firstNoteMs) &&
@@ -1914,6 +2608,7 @@ export const PlayState: React.FC<PlayStateProps> = ({
     restartSong,
     skipIntro,
     startAllStems,
+    triggerSpaceDodge,
   ]);
 
   useEffect(() => {
@@ -1987,11 +2682,21 @@ export const PlayState: React.FC<PlayStateProps> = ({
 
       const s = stateRef.current;
       const cfg = gameConfigRef.current;
+      const activeBf = s.bfCharOverride || bfChar;
+      const activeDad = s.dadCharOverride || dadChar;
+      const activeDad2 = s.dad2CharOverride || dad2Char;
+      const activeGf = s.gfCharOverride || gfChar;
       const rate = Math.max(0.5, Math.min(2, p.playbackRate ?? 1));
       const hasAnyStems = Boolean(song.instBuffer || song.voicesBuffer || song.voicesOpponentBuffer);
 
-      // Poll Gamepad inputs (D-pad 14/13/12/15 or Face buttons 2/0/3/1 -> Left/Down/Up/Right)
-      if (typeof navigator !== 'undefined' && navigator.getGamepads) {
+      // Poll Gamepad inputs only when active (D-pad 14/13/12/15 or Face buttons 2/0/3/1)
+      if (
+        !pausedRef.current &&
+        !blueballedRef.current &&
+        !s.ended &&
+        typeof navigator !== 'undefined' &&
+        navigator.getGamepads
+      ) {
         const pad = navigator.getGamepads()?.[0];
         if (pad) {
           const gpStates = [
@@ -2027,6 +2732,7 @@ export const PlayState: React.FC<PlayStateProps> = ({
         }
 
         const { beatChanged, stepChanged } = conductor.update(s.songTime, chart.bpm);
+        s.currentBpm = conductor.bpm;
 
         if (beatChanged) {
           if (s.bopRate > 0 && conductor.curBeat % s.bopRate === 0) {
@@ -2034,13 +2740,16 @@ export const PlayState: React.FC<PlayStateProps> = ({
             s.hudZoom += 0.035 * s.bopIntensity;
           }
           const dancePose: CharacterPose = conductor.curBeat % 2 === 0 ? 'danceLeft' : 'danceRight';
-          if (s.gfPoseTimer <= 0 && gfChar.hasDanceLeftRight) {
+          if (s.gfPoseTimer <= 0 && activeGf.hasDanceLeftRight) {
             s.gfPose = dancePose;
           }
-          if (s.dadPoseTimer <= 0 && dadChar.hasDanceLeftRight) {
+          if (s.dadPoseTimer <= 0 && activeDad.hasDanceLeftRight) {
             s.dadPose = dancePose;
           }
-          if (s.bfPoseTimer <= 0 && bfChar.hasDanceLeftRight) {
+          if (activeDad2 && s.dad2PoseTimer <= 0 && activeDad2.hasDanceLeftRight) {
+            s.dad2Pose = dancePose;
+          }
+          if (s.bfPoseTimer <= 0 && activeBf.hasDanceLeftRight) {
             s.bfPose = dancePose;
           }
           if (s.companionPoseTimer <= 0 && extraCompanionInfo?.char.hasDanceLeftRight) {
@@ -2061,42 +2770,169 @@ export const PlayState: React.FC<PlayStateProps> = ({
           }
         }
 
-        // Process follow-up strikes from multi-beat Punch events
-        if (s.punchTimesMs.length > 0 && s.songTime >= s.punchTimesMs[0]) {
-          while (s.punchTimesMs.length > 0 && s.songTime >= s.punchTimesMs[0]) {
-            s.punchTimesMs.shift();
+        // Execute multi-animation note steps & cameo character swaps
+        if (s.pendingNoteAnims.length > 0) {
+          const remaining: typeof s.pendingNoteAnims = [];
+          for (const step of s.pendingNoteAnims) {
+            if (s.songTime < step.runAtMs) {
+              remaining.push(step);
+              continue;
+            }
+            const tLow = step.target.toLowerCase();
+            const slot: 'bf' | 'dad' | 'dad2' | 'gf' =
+              step.target === 'dad2' || (activeDad2 && tLow === activeDad2.id.toLowerCase())
+                ? 'dad2'
+                : step.target === 'dad' || tLow === activeDad.id.toLowerCase()
+                ? 'dad'
+                : step.target === 'gf' || tLow === activeGf.id.toLowerCase()
+                ? 'gf'
+                : 'bf';
+            if (step.characterId) {
+              const cid = step.characterId.toLowerCase();
+              const cameo =
+                characters.find((c) => c.id.toLowerCase() === cid) ||
+                characters.find((c) => c.name.toLowerCase() === cid);
+              if (cameo) {
+                const holdMs = Math.max(300, Math.min(8000, step.cameoHoldMs ?? 900));
+                if (slot === 'bf') {
+                  if (!s.cameoRevert.bf) s.cameoRevert.bf = { revertAtMs: s.songTime + holdMs, prev: s.bfCharOverride };
+                  else s.cameoRevert.bf.revertAtMs = Math.max(s.cameoRevert.bf.revertAtMs, s.songTime + holdMs);
+                  s.bfCharOverride = cameo;
+                } else if (slot === 'dad2') {
+                  if (!s.cameoRevert.dad2) s.cameoRevert.dad2 = { revertAtMs: s.songTime + holdMs, prev: s.dad2CharOverride };
+                  else s.cameoRevert.dad2.revertAtMs = Math.max(s.cameoRevert.dad2.revertAtMs, s.songTime + holdMs);
+                  s.dad2CharOverride = cameo;
+                } else if (slot === 'dad') {
+                  if (!s.cameoRevert.dad) s.cameoRevert.dad = { revertAtMs: s.songTime + holdMs, prev: s.dadCharOverride };
+                  else s.cameoRevert.dad.revertAtMs = Math.max(s.cameoRevert.dad.revertAtMs, s.songTime + holdMs);
+                  s.dadCharOverride = cameo;
+                } else {
+                  if (!s.cameoRevert.gf) s.cameoRevert.gf = { revertAtMs: s.songTime + holdMs, prev: s.gfCharOverride };
+                  else s.cameoRevert.gf.revertAtMs = Math.max(s.cameoRevert.gf.revertAtMs, s.songTime + holdMs);
+                  s.gfCharOverride = cameo;
+                }
+              }
+            }
+            triggerCharCustomAnim(slot, step.anim, step.fallbackPoseIdx, step.useAlt);
           }
-          const activeDad = s.dadCharOverride || dadChar;
-          const activeBf = s.bfCharOverride || bfChar;
-          const dadAnim = hasCharAnim(activeDad, 'punch')
-            ? 'punch'
-            : hasCharAnim(activeDad, 'attack')
-            ? 'attack'
-            : 'singLEFT';
-          const bfAnim = hasCharAnim(activeBf, 'dodge')
-            ? 'dodge'
-            : hasCharAnim(activeBf, 'hey')
-            ? 'hey'
-            : 'singDOWN';
-          s.dadPose = dadAnim;
-          s.dadPoseTimer = getAnimDurationSec(activeDad, dadAnim, 0.36);
-          s.dadPoseDur = s.dadPoseTimer;
-          s.dadPoseElapsed = 0;
-          s.bfPose = bfAnim;
-          s.bfPoseTimer = getAnimDurationSec(activeBf, bfAnim, 0.36);
-          s.bfPoseDur = s.bfPoseTimer;
-          s.bfPoseElapsed = 0;
-          s.camZoom += 0.048;
-          s.hudZoom += 0.055;
-          s.eventShakeTimer = 0.2;
-          s.eventShakeIntensity = 11;
-          audioEngine.playNoteSfx('shoot');
-          s.popup = {
-            text: 'DODGE!',
-            color: '#FACC15',
-            combo: s.combo,
-            life: 0.45,
-          };
+          s.pendingNoteAnims = remaining;
+        }
+        // Revert expired cameo character swaps cleanly
+        (['bf', 'dad', 'dad2', 'gf'] as const).forEach((slot) => {
+          const rev = s.cameoRevert[slot];
+          if (rev && s.songTime >= rev.revertAtMs) {
+            if (slot === 'bf') s.bfCharOverride = rev.prev;
+            else if (slot === 'dad2') s.dad2CharOverride = rev.prev;
+            else if (slot === 'dad') s.dadCharOverride = rev.prev;
+            else s.gfCharOverride = rev.prev;
+            s.cameoRevert[slot] = null;
+          }
+        });
+
+        // Process scheduled Space-to-Dodge Punch events (with botplay auto-dodge & miss penalty)
+        let anyPunchWarning = false;
+        for (let pi = 0; pi < s.pendingPunches.length; pi++) {
+          const pn = s.pendingPunches[pi];
+          if (pn.resolved) continue;
+          if (s.songTime < pn.hitMs - pn.telegraphMs) break;
+          if (p.botplay && s.songTime >= pn.hitMs - 45) {
+            pn.dodged = true;
+            pn.resolved = true;
+            const dadAnim = hasCharAnim(activeDad, 'punch')
+              ? 'punch'
+              : hasCharAnim(activeDad, 'attack')
+              ? 'attack'
+              : pi % 2 === 0
+              ? 'singRIGHT'
+              : 'singLEFT';
+            const bfAnim = hasCharAnim(activeBf, 'dodge')
+              ? 'dodge'
+              : hasCharAnim(activeBf, 'hey')
+              ? 'hey'
+              : 'singUP';
+            s.dadPose = dadAnim;
+            s.dadPoseTimer = getAnimDurationSec(activeDad, dadAnim, 0.42);
+            s.dadPoseDur = s.dadPoseTimer;
+            s.dadPoseElapsed = 0;
+            s.bfPose = bfAnim;
+            s.bfPoseTimer = getAnimDurationSec(activeBf, bfAnim, 0.45);
+            s.bfPoseDur = s.bfPoseTimer;
+            s.bfPoseElapsed = 0;
+            s.score += 250;
+            s.health = Math.min(2, s.health + 0.04);
+            s.camZoom += 0.05;
+            s.hudZoom += 0.055;
+            s.eventShakeTimer = 0.2;
+            s.eventShakeIntensity = 12;
+            audioEngine.playNoteSfx('shoot');
+            s.popups.push({
+              text: 'DODGED!',
+              color: '#38BDF8',
+              combo: s.combo,
+              life: 0.55,
+              maxLife: 0.55,
+              x: 1280 * 0.52 + (Math.random() - 0.5) * 28,
+              y: 290,
+              vx: (Math.random() - 0.5) * 22,
+              vy: -135,
+            });
+            if (s.popups.length > 6) s.popups.shift();
+            continue;
+          }
+          if (s.songTime > pn.hitMs + 200) {
+            pn.resolved = true;
+            const dadAnim = hasCharAnim(activeDad, 'punch')
+              ? 'punch'
+              : hasCharAnim(activeDad, 'attack')
+              ? 'attack'
+              : pi % 2 === 0
+              ? 'singRIGHT'
+              : 'singLEFT';
+            const bfAnim = hasCharAnim(activeBf, 'hurt')
+              ? 'hurt'
+              : 'singLEFTmiss';
+            s.dadPose = dadAnim;
+            s.dadPoseTimer = getAnimDurationSec(activeDad, dadAnim, 0.42);
+            s.dadPoseDur = s.dadPoseTimer;
+            s.dadPoseElapsed = 0;
+            s.bfPose = bfAnim;
+            s.bfPoseTimer = getAnimDurationSec(activeBf, bfAnim, 0.45);
+            s.bfPoseDur = s.bfPoseTimer;
+            s.bfPoseElapsed = 0;
+            if (!p.practiceMode) {
+              s.health = Math.max(0, s.health - 0.35);
+            }
+            s.misses += 1;
+            s.combo = 0;
+            s.judgements.MISS += 1;
+            s.totalJudged += 1;
+            s.camZoom += 0.06;
+            s.hudZoom += 0.06;
+            s.eventShakeTimer = 0.32;
+            s.eventShakeIntensity = 20;
+            s.punchFlashTimer = 0.28;
+            audioEngine.playNoteSfx('miss');
+            audioEngine.playNoteSfx('shoot');
+            s.popups.push({
+              text: 'HIT!',
+              color: '#EF4444',
+              combo: 0,
+              life: 0.65,
+              maxLife: 0.65,
+              x: 1280 * 0.52 + (Math.random() - 0.5) * 24,
+              y: 290,
+              vx: (Math.random() - 0.5) * 18,
+              vy: -120,
+            });
+            if (s.popups.length > 6) s.popups.shift();
+            continue;
+          }
+          anyPunchWarning = true;
+          break;
+        }
+        if (anyPunchWarning !== dodgePromptActiveRef.current) {
+          dodgePromptActiveRef.current = anyPunchWarning;
+          setDodgePromptActive(anyPunchWarning);
         }
 
         // Process Opponent Notes + Botplay + Missed Notes (O(visible) with early break)
@@ -2119,25 +2955,82 @@ export const PlayState: React.FC<PlayStateProps> = ({
           if (!n.isPlayer && n.strumTime <= s.songTime) {
             s.hitNoteIds.add(n.id);
             if (nt.hitAction !== 'damage' && nt.hitAction !== 'kill') {
-              if (nt.opponentTriggerAnim && nt.hitAnim) {
-                triggerCharCustomAnim('dad', nt.hitAnim, poseIdx, Boolean(n.altAnim || s.altAnimActive));
-              } else {
-                const pose = resolveSingPose(dadChar, poseIdx, Boolean(n.altAnim || s.altAnimActive));
-                const dur = Math.max(0.36, n.sustainLength / 1000 / rate + 0.18);
-                s.dadPose = pose;
-                s.dadPoseTimer = dur;
-                s.dadPoseDur = dur;
-                s.dadPoseElapsed = 0;
-                fireLinkedReaction('dad', pose, poseIdx, 'sing', n.sustainLength > 40);
+              // Dual-opponent routing (e.g. Matt & Shaggy): Dad 1, Dad 2, or Both!
+              let triggerDad1 = true;
+              let triggerDad2 = false;
+              if (activeDad2) {
+                if (n.opponentSinger === 'both') {
+                  triggerDad1 = true;
+                  triggerDad2 = true;
+                } else if (n.opponentSinger === 'dad2') {
+                  triggerDad1 = false;
+                  triggerDad2 = true;
+                } else if (n.opponentSinger === 'dad1') {
+                  triggerDad1 = true;
+                  triggerDad2 = false;
+                } else {
+                  const syncMode = song.dad2SyncMode || 'alternate';
+                  if (syncMode === 'both') {
+                    triggerDad1 = true;
+                    triggerDad2 = true;
+                  } else if (syncMode === 'tagged') {
+                    triggerDad1 = true;
+                    triggerDad2 = false;
+                  } else {
+                    const phraseMs = Math.max(400, (60000 / Math.max(40, conductor.bpm)) * 4);
+                    const isSecondTurn = Math.floor(n.strumTime / phraseMs) % 2 === 1;
+                    triggerDad1 = !isSecondTurn;
+                    triggerDad2 = isSecondTurn;
+                  }
+                }
+              }
+
+              const releaseHold = getSingReleaseHoldSec(conductor.bpm);
+              if (triggerDad1) {
+                if (nt.opponentTriggerAnim && nt.hitAnim) {
+                  triggerCharCustomAnim('dad', nt.hitAnim, poseIdx, Boolean(n.altAnim || s.altAnimActive));
+                } else {
+                  const pose = resolveSingPose(activeDad, poseIdx, Boolean(n.altAnim || s.altAnimActive));
+                  const naturalDur = getAnimDurationSec(activeDad, pose, 0.36);
+                  s.dadPose = pose;
+                  s.dadHoldBasePose = pose;
+                  s.dadPoseDur = naturalDur;
+                  s.dadPoseTimer = Math.max(naturalDur, releaseHold);
+                  s.dadPoseElapsed = 0;
+                  s.dadHoldLooping = false;
+                  s.dadHoldLoopElapsed = 0;
+                  s.dadHoldTime = 0;
+                  s.dadIsHolding = n.sustainLength > 40;
+                  s.dadHoldNoteId = n.sustainLength > 40 ? n.id : '';
+                  fireLinkedReaction('dad', pose, poseIdx, 'sing', n.sustainLength > 40);
+                }
+                if (n.sustainLength > 40) s.oppActiveSustains.set(n.lane, n);
+              }
+              if (triggerDad2 && activeDad2) {
+                if (nt.opponentTriggerAnim && nt.hitAnim) {
+                  triggerCharCustomAnim('dad2', nt.hitAnim, poseIdx, Boolean(n.altAnim || s.altAnimActive));
+                } else {
+                  const pose2 = resolveSingPose(activeDad2, poseIdx, Boolean(n.altAnim || s.altAnimActive));
+                  const naturalDur2 = getAnimDurationSec(activeDad2, pose2, 0.36);
+                  s.dad2Pose = pose2;
+                  s.dad2HoldBasePose = pose2;
+                  s.dad2PoseDur = naturalDur2;
+                  s.dad2PoseTimer = Math.max(naturalDur2, releaseHold);
+                  s.dad2PoseElapsed = 0;
+                  s.dad2HoldLooping = false;
+                  s.dad2HoldLoopElapsed = 0;
+                  s.dad2HoldTime = 0;
+                  s.dad2IsHolding = n.sustainLength > 40;
+                  s.dad2HoldNoteId = n.sustainLength > 40 ? n.id : '';
+                }
+                if (n.sustainLength > 40) s.opp2ActiveSustains.set(n.lane, n);
               }
               s.oppReceptorGlow[n.lane] = 1;
               s.oppReceptorScale[n.lane] = 1.14;
               if (n.sustainLength > 40) {
-                s.oppTapFlash[n.lane] = false;
-                s.oppActiveSustains.set(n.lane, n);
+                s.oppConfirmTimers[n.lane] = 0;
               } else {
-                // 0.1ms instant snap for opponent single tap notes; long notes glow normally
-                s.oppTapFlash[n.lane] = true;
+                s.oppConfirmTimers[n.lane] = 0.095;
               }
               if (!song.voicesBuffer && !song.voicesOpponentBuffer) {
                 audioEngine.playVocal(false, poseIdx, n.sustainLength / rate, song.synthPreset || 'bopeebo');
@@ -2150,11 +3043,10 @@ export const PlayState: React.FC<PlayStateProps> = ({
               s.hitNoteIds.add(n.id);
               registerJudgement('SICK', n.lane, n, 0.1);
               if (n.sustainLength > 40) {
-                s.botplayTapFlash[n.lane] = false;
+                s.botplayConfirmTimers[n.lane] = 0;
                 s.activeSustains.set(n.lane, n);
               } else {
-                // 0.1ms instant snap for Botplay single tap notes; long notes hold & glow normally
-                s.botplayTapFlash[n.lane] = true;
+                s.botplayConfirmTimers[n.lane] = 0.095;
               }
             }
           } else if (n.isPlayer && adjustedTime - n.strumTime > missWindow) {
@@ -2171,28 +3063,121 @@ export const PlayState: React.FC<PlayStateProps> = ({
           }
         }
 
-        // Opponent sustain hold glow & continuous open-mouth singing pose
-        let oppHolding = false;
-        s.oppActiveSustains.forEach((note, lane) => {
+        const releaseHoldSec = getSingReleaseHoldSec(conductor.bpm);
+
+        // Opponent sustain hold glow & latest-lane singing pose (true FPS + dedicated -loop/-hold support)
+        let latestOppHold: { note: ChartNote; lane: number; poseIdx: number } | null = null;
+        for (const [lane, note] of s.oppActiveSustains.entries()) {
           if (s.songTime <= note.strumTime + note.sustainLength) {
             const poseIdx = (laneSpecs[lane % laneSpecs.length] || laneSpecs[0]).poseIdx;
-            const pose = resolveSingPose(dadChar, poseIdx, Boolean(note.altAnim || s.altAnimActive));
-            s.dadPose = pose;
-            s.dadPoseTimer = Math.max(s.dadPoseTimer, 0.26);
             s.oppReceptorGlow[lane] = 0.88;
-            oppHolding = true;
-            fireLinkedReaction('dad', pose, poseIdx, 'sing', true);
+            if (!latestOppHold || note.strumTime >= latestOppHold.note.strumTime) {
+              latestOppHold = { note, lane, poseIdx };
+            }
           } else {
             s.oppActiveSustains.delete(lane);
           }
-        });
-        if (oppHolding) s.dadHoldTime += dt;
-        else s.dadHoldTime = 0;
+        }
+        const oppHolding = latestOppHold !== null;
+        if (latestOppHold) {
+          const { note: holdNote, poseIdx } = latestOppHold;
+          const basePose = resolveSingPose(activeDad, poseIdx, Boolean(holdNote.altAnim || s.altAnimActive));
+          if (s.dadHoldNoteId !== holdNote.id && s.dadHoldBasePose !== basePose) {
+            const naturalDur = getAnimDurationSec(activeDad, basePose, 0.36);
+            s.dadPose = basePose;
+            s.dadHoldBasePose = basePose;
+            s.dadPoseDur = naturalDur;
+            s.dadPoseElapsed = 0;
+            s.dadHoldLooping = false;
+            s.dadHoldLoopElapsed = 0;
+            s.dadHoldTime = 0;
+          }
+          s.dadHoldNoteId = holdNote.id;
+          s.dadIsHolding = true;
+          s.dadHoldTime += dt;
+          s.dadPoseTimer = Math.max(s.dadPoseTimer, releaseHoldSec);
+          if (!s.dadHoldLooping && s.dadPoseElapsed >= s.dadPoseDur) {
+            const loopPose = resolveHoldLoopPose(activeDad, s.dadHoldBasePose);
+            if (loopPose) {
+              s.dadPose = loopPose;
+              s.dadPoseDur = getAnimDurationSec(activeDad, loopPose, 0.32);
+              s.dadHoldLooping = true;
+              s.dadHoldLoopElapsed = 0;
+            }
+          }
+          if (s.dadHoldLooping) {
+            s.dadHoldLoopElapsed += dt;
+          }
+          fireLinkedReaction('dad', basePose, poseIdx, 'sing', true);
+        } else {
+          if (s.dadIsHolding) {
+            s.dadIsHolding = false;
+            if (s.dadHoldLooping) {
+              s.dadPoseTimer = Math.min(s.dadPoseTimer, Math.max(0.14, releaseHoldSec * 0.6));
+            }
+          }
+          s.dadHoldTime = 0;
+          s.dadHoldNoteId = '';
+        }
 
-        // Player sustain hold scoring with configurable sustain grace window + open-mouth singing loop
-        let bfHolding = false;
-        s.activeSustains.forEach((note, lane) => {
-          const poseIdx = (laneSpecs[lane % laneSpecs.length] || laneSpecs[0]).poseIdx;
+        // Second opponent (Dad 2) sustain hold decay & loop support
+        let latestOpp2Hold: { note: ChartNote; lane: number; poseIdx: number } | null = null;
+        for (const [lane, note] of s.opp2ActiveSustains.entries()) {
+          if (s.songTime <= note.strumTime + note.sustainLength) {
+            const poseIdx = (laneSpecs[lane % laneSpecs.length] || laneSpecs[0]).poseIdx;
+            s.oppReceptorGlow[lane] = 0.88;
+            if (!latestOpp2Hold || note.strumTime >= latestOpp2Hold.note.strumTime) {
+              latestOpp2Hold = { note, lane, poseIdx };
+            }
+          } else {
+            s.opp2ActiveSustains.delete(lane);
+          }
+        }
+        if (latestOpp2Hold && activeDad2) {
+          const { note: holdNote2, poseIdx } = latestOpp2Hold;
+          const basePose2 = resolveSingPose(activeDad2, poseIdx, Boolean(holdNote2.altAnim || s.altAnimActive));
+          if (s.dad2HoldNoteId !== holdNote2.id && s.dad2HoldBasePose !== basePose2) {
+            const naturalDur2 = getAnimDurationSec(activeDad2, basePose2, 0.36);
+            s.dad2Pose = basePose2;
+            s.dad2HoldBasePose = basePose2;
+            s.dad2PoseDur = naturalDur2;
+            s.dad2PoseElapsed = 0;
+            s.dad2HoldLooping = false;
+            s.dad2HoldLoopElapsed = 0;
+            s.dad2HoldTime = 0;
+          }
+          s.dad2HoldNoteId = holdNote2.id;
+          s.dad2IsHolding = true;
+          s.dad2HoldTime += dt;
+          s.dad2PoseTimer = Math.max(s.dad2PoseTimer, releaseHoldSec);
+          if (!s.dad2HoldLooping && s.dad2PoseElapsed >= s.dad2PoseDur) {
+            const loopPose2 = resolveHoldLoopPose(activeDad2, s.dad2HoldBasePose);
+            if (loopPose2) {
+              s.dad2Pose = loopPose2;
+              s.dad2PoseDur = getAnimDurationSec(activeDad2, loopPose2, 0.32);
+              s.dad2HoldLooping = true;
+              s.dad2HoldLoopElapsed = 0;
+            }
+          }
+          if (s.dad2HoldLooping) {
+            s.dad2HoldLoopElapsed += dt;
+          }
+        } else {
+          if (s.dad2IsHolding) {
+            s.dad2IsHolding = false;
+            if (s.dad2HoldLooping) {
+              s.dad2PoseTimer = Math.min(s.dad2PoseTimer, Math.max(0.14, releaseHoldSec * 0.6));
+            }
+          }
+          s.dad2HoldTime = 0;
+          s.dad2HoldNoteId = '';
+        }
+
+        // Player sustain hold scoring with configurable sustain grace window + latest-lane natural sustain animation
+        let latestBfHold: { note: ChartNote; lane: number; poseIdx: number } | null = null;
+        for (const [lane, note] of s.activeSustains.entries()) {
+          const spec = laneSpecs[lane % laneSpecs.length] || laneSpecs[0];
+          const poseIdx = spec.poseIdx;
           const withinGrace =
             s.pressedLanes[lane] ||
             p.botplay ||
@@ -2200,23 +3185,105 @@ export const PlayState: React.FC<PlayStateProps> = ({
           if (adjustedTime <= note.strumTime + note.sustainLength && withinGrace) {
             s.score += Math.round(dt * 120);
             s.health = Math.min(2, s.health + dt * 0.08);
-            const pose = resolveSingPose(bfChar, poseIdx, Boolean(note.altAnim || s.altAnimActive));
-            s.bfPose = pose;
-            s.bfPoseTimer = 0.26;
             s.receptorGlow[lane] = 0.95;
-            bfHolding = true;
-            fireLinkedReaction('bf', pose, poseIdx, 'sing', true);
+            if (!latestBfHold || note.strumTime >= latestBfHold.note.strumTime) {
+              latestBfHold = { note, lane, poseIdx };
+            }
           } else {
             s.activeSustains.delete(lane);
+            if (adjustedTime <= note.strumTime + note.sustainLength - 35) {
+              // Released early: record drop timestamp so tail draws faded instead of popping out
+              s.droppedSustainTimes.set(note.id, adjustedTime);
+            } else if (note.sustainLength >= 140 && !p.reducedParticles) {
+              // Completed hold cleanly: subtle hold-end burst!
+              const layout = getKeyCountLayout(keyCount, p.middlescroll);
+              const strumY = p.downscroll ? 585 : 115;
+              const nx = layout.playerStartX + lane * layout.laneWidth;
+              s.splashRings.push({
+                x: nx,
+                y: strumY,
+                radius: layout.noteSize * 0.22,
+                maxRadius: layout.noteSize * 0.78,
+                life: 0.22,
+                maxLife: 0.22,
+                color: spec.color || '#38BDF8',
+              });
+            }
           }
-        });
-        if (bfHolding) s.bfHoldTime += dt;
-        else s.bfHoldTime = 0;
+        }
+        const bfHolding = latestBfHold !== null;
+        if (latestBfHold) {
+          const { note: holdNote, poseIdx } = latestBfHold;
+          const basePose = resolveSingPose(activeBf, poseIdx, Boolean(holdNote.altAnim || s.altAnimActive));
+          // Keep pose attached to latest note unless this sustain is newer or the previous note already settled
+          const holdOwnsPose =
+            s.bfHoldNoteId === holdNote.id ||
+            s.bfHoldBasePose === basePose ||
+            s.bfPoseElapsed >= s.bfPoseDur * 0.85;
+          if (holdOwnsPose) {
+            if (s.bfHoldNoteId !== holdNote.id && s.bfHoldBasePose !== basePose) {
+              const naturalDur = getAnimDurationSec(activeBf, basePose, 0.36);
+              s.bfPose = basePose;
+              s.bfHoldBasePose = basePose;
+              s.bfPoseDur = naturalDur;
+              s.bfPoseElapsed = 0;
+              s.bfHoldLooping = false;
+              s.bfHoldLoopElapsed = 0;
+              s.bfHoldTime = 0;
+            }
+            s.bfHoldNoteId = holdNote.id;
+            s.bfIsHolding = true;
+            s.bfHoldTime += dt;
+            s.bfPoseTimer = Math.max(s.bfPoseTimer, releaseHoldSec);
+            if (!s.bfHoldLooping && s.bfPoseElapsed >= s.bfPoseDur) {
+              const loopPose = resolveHoldLoopPose(activeBf, s.bfHoldBasePose);
+              if (loopPose) {
+                s.bfPose = loopPose;
+                s.bfPoseDur = getAnimDurationSec(activeBf, loopPose, 0.32);
+                s.bfHoldLooping = true;
+                s.bfHoldLoopElapsed = 0;
+              }
+            }
+            if (s.bfHoldLooping) {
+              s.bfHoldLoopElapsed += dt;
+            }
+          }
+          fireLinkedReaction('bf', basePose, poseIdx, 'sing', true);
+        } else {
+          if (s.bfIsHolding) {
+            s.bfIsHolding = false;
+            if (s.bfHoldLooping) {
+              s.bfPoseTimer = Math.min(s.bfPoseTimer, Math.max(0.14, releaseHoldSec * 0.6));
+            }
+          }
+          s.bfHoldTime = 0;
+          s.bfHoldNoteId = '';
+        }
+
         if (!bfHolding && !oppHolding) {
-          s.companionIsHolding = false;
+          if (s.companionIsHolding) {
+            s.companionIsHolding = false;
+            if (s.companionHoldLooping) {
+              s.companionPoseTimer = Math.min(s.companionPoseTimer, Math.max(0.14, releaseHoldSec * 0.6));
+            }
+          }
           s.companionHoldTime = 0;
         } else if (s.companionIsHolding) {
           s.companionHoldTime += dt;
+          if (extraCompanionInfo) {
+            if (!s.companionHoldLooping && s.companionPoseElapsed >= s.companionPoseDur) {
+              const loopPose = resolveHoldLoopPose(extraCompanionInfo.char, s.companionHoldBasePose);
+              if (loopPose) {
+                s.companionPose = loopPose;
+                s.companionPoseDur = getAnimDurationSec(extraCompanionInfo.char, loopPose, 0.32);
+                s.companionHoldLooping = true;
+                s.companionHoldLoopElapsed = 0;
+              }
+            }
+            if (s.companionHoldLooping) {
+              s.companionHoldLoopElapsed += dt;
+            }
+          }
         }
 
         if (s.songTime >= songEndMs) {
@@ -2253,7 +3320,9 @@ export const PlayState: React.FC<PlayStateProps> = ({
       const hudDamp = 1 - Math.exp(-8.5 * dt);
       const hpDamp = 1 - Math.exp(-16 * dt);
       const scaleDamp = 1 - Math.exp(-22 * dt);
+      const speedDamp = 1 - Math.exp(-s.scrollSpeedLerpRate * dt);
 
+      s.scrollSpeed += (s.targetScrollSpeed - s.scrollSpeed) * speedDamp;
       s.camX += (s.targetCamX - s.camX) * camDamp;
       s.camY += (s.targetCamY - s.camY) * camDamp;
       s.camZoom += (s.baseCamZoom - s.camZoom) * zoomDamp;
@@ -2270,23 +3339,43 @@ export const PlayState: React.FC<PlayStateProps> = ({
         s.bfPoseTimer -= dt;
         s.bfPoseElapsed += dt;
         if (s.bfPoseTimer <= 0) {
-          s.bfPose = bfChar.hasDanceLeftRight ? (conductor.curBeat % 2 === 0 ? 'danceLeft' : 'danceRight') : 'idle';
+          s.bfPose = activeBf.hasDanceLeftRight ? (conductor.curBeat % 2 === 0 ? 'danceLeft' : 'danceRight') : 'idle';
           s.bfPoseElapsed = 0;
+          s.bfIsHolding = false;
+          s.bfHoldLooping = false;
+          s.bfHoldLoopElapsed = 0;
+          s.bfHoldTime = 0;
         }
       }
       if (s.dadPoseTimer > 0) {
         s.dadPoseTimer -= dt;
         s.dadPoseElapsed += dt;
         if (s.dadPoseTimer <= 0) {
-          s.dadPose = dadChar.hasDanceLeftRight ? (conductor.curBeat % 2 === 0 ? 'danceLeft' : 'danceRight') : 'idle';
+          s.dadPose = activeDad.hasDanceLeftRight ? (conductor.curBeat % 2 === 0 ? 'danceLeft' : 'danceRight') : 'idle';
           s.dadPoseElapsed = 0;
+          s.dadIsHolding = false;
+          s.dadHoldLooping = false;
+          s.dadHoldLoopElapsed = 0;
+          s.dadHoldTime = 0;
+        }
+      }
+      if (s.dad2PoseTimer > 0) {
+        s.dad2PoseTimer -= dt;
+        s.dad2PoseElapsed += dt;
+        if (s.dad2PoseTimer <= 0 && activeDad2) {
+          s.dad2Pose = activeDad2.hasDanceLeftRight ? (conductor.curBeat % 2 === 0 ? 'danceLeft' : 'danceRight') : 'idle';
+          s.dad2PoseElapsed = 0;
+          s.dad2IsHolding = false;
+          s.dad2HoldLooping = false;
+          s.dad2HoldLoopElapsed = 0;
+          s.dad2HoldTime = 0;
         }
       }
       if (s.gfPoseTimer > 0) {
         s.gfPoseTimer -= dt;
         s.gfPoseElapsed += dt;
         if (s.gfPoseTimer <= 0) {
-          s.gfPose = gfChar.hasDanceLeftRight ? (conductor.curBeat % 2 === 0 ? 'danceLeft' : 'danceRight') : 'idle';
+          s.gfPose = activeGf.hasDanceLeftRight ? (conductor.curBeat % 2 === 0 ? 'danceLeft' : 'danceRight') : 'idle';
           s.gfPoseElapsed = 0;
         }
       }
@@ -2301,24 +3390,43 @@ export const PlayState: React.FC<PlayStateProps> = ({
             : 'idle';
           s.companionPoseElapsed = 0;
           s.companionIsHolding = false;
+          s.companionHoldLooping = false;
+          s.companionHoldLoopElapsed = 0;
+          s.companionHoldTime = 0;
         }
       }
 
       for (let i = 0; i < keyCount; i++) {
-        if (!s.botplayTapFlash[i]) {
-          s.receptorGlow[i] = Math.max(0, (s.receptorGlow[i] || 0) - dt * 4.5);
+        if ((s.botplayConfirmTimers[i] || 0) > 0) {
+          s.botplayConfirmTimers[i] -= dt;
+          if (s.botplayConfirmTimers[i] <= 0 && !s.activeSustains.has(i)) {
+            s.botplayConfirmTimers[i] = 0;
+            s.receptorGlow[i] = 0;
+            s.receptorScale[i] = 1;
+          }
+        } else {
+          s.receptorGlow[i] = Math.max(0, (s.receptorGlow[i] || 0) - dt * 6.5);
         }
-        if (!s.oppTapFlash[i]) {
-          s.oppReceptorGlow[i] = Math.max(0, (s.oppReceptorGlow[i] || 0) - dt * 4.5);
+
+        if ((s.oppConfirmTimers[i] || 0) > 0) {
+          s.oppConfirmTimers[i] -= dt;
+          if (s.oppConfirmTimers[i] <= 0 && !s.oppActiveSustains.has(i)) {
+            s.oppConfirmTimers[i] = 0;
+            s.oppReceptorGlow[i] = 0;
+            s.oppReceptorScale[i] = 1;
+          }
+        } else {
+          s.oppReceptorGlow[i] = Math.max(0, (s.oppReceptorGlow[i] || 0) - dt * 6.5);
         }
+
         const botHolding = p.botplay && s.activeSustains.has(i);
         const oppHoldingLane = s.oppActiveSustains.has(i);
         const targetPlayerScale = s.pressedLanes[i] || botHolding ? 0.88 : 1;
         const targetOppScale = oppHoldingLane ? 0.92 : 1;
-        if (!s.botplayTapFlash[i]) {
+        if ((s.botplayConfirmTimers[i] || 0) <= 0) {
           s.receptorScale[i] = (s.receptorScale[i] ?? 1) + (targetPlayerScale - (s.receptorScale[i] ?? 1)) * scaleDamp;
         }
-        if (!s.oppTapFlash[i]) {
+        if ((s.oppConfirmTimers[i] || 0) <= 0) {
           s.oppReceptorScale[i] = (s.oppReceptorScale[i] ?? 1) + (targetOppScale - (s.oppReceptorScale[i] ?? 1)) * scaleDamp;
         }
       }
@@ -2345,6 +3453,15 @@ export const PlayState: React.FC<PlayStateProps> = ({
         }
         s.splashRings = aliveRings;
       }
+      if (s.spriteSplashes.length > 0) {
+        const aliveSprites: SpriteSplash[] = [];
+        for (let i = 0; i < s.spriteSplashes.length; i++) {
+          const sp = s.spriteSplashes[i];
+          sp.life -= dt;
+          if (sp.life > 0) aliveSprites.push(sp);
+        }
+        s.spriteSplashes = aliveSprites;
+      }
       if (s.hitErrors.length > 0) {
         const aliveErr: Array<{ ms: number; color: string; life: number }> = [];
         for (let i = 0; i < s.hitErrors.length; i++) {
@@ -2354,17 +3471,38 @@ export const PlayState: React.FC<PlayStateProps> = ({
         }
         s.hitErrors = aliveErr;
       }
-      if (s.popup) {
-        s.popup.life -= dt;
-        if (s.popup.life <= 0) s.popup = null;
+      if (s.popups.length > 0) {
+        const alivePopups: FloatingPopup[] = [];
+        for (let i = 0; i < s.popups.length; i++) {
+          const pop = s.popups[i];
+          pop.vy += 420 * dt;
+          pop.x += pop.vx * dt;
+          pop.y += pop.vy * dt;
+          pop.life -= dt;
+          if (pop.life > 0) alivePopups.push(pop);
+        }
+        s.popups = alivePopups;
       }
 
       if (s.eventShakeTimer > 0) {
         s.eventShakeTimer = Math.max(0, s.eventShakeTimer - dt);
       }
+      if (s.punchFlashTimer > 0) {
+        s.punchFlashTimer = Math.max(0, s.punchFlashTimer - dt);
+      }
+      if (s.eventBlackBarsCurrent !== s.eventBlackBarsTarget) {
+        const diff = s.eventBlackBarsTarget - s.eventBlackBarsCurrent;
+        const step = dt * s.eventBlackBarsSpeed;
+        if (Math.abs(diff) <= step) {
+          s.eventBlackBarsCurrent = s.eventBlackBarsTarget;
+        } else {
+          s.eventBlackBarsCurrent += Math.sign(diff) * step;
+        }
+      }
 
-      // Evaluate live Modchart frame
-      const modFrame = evaluateModchartFrame(chart.modchart, s.songTime, conductor.bpm, keyCount);
+      // Evaluate live BPM-change-aware Modchart frame
+      const modBeatFloat = conductor.getBeatFloat(s.songTime, chart.bpm);
+      const modFrame = evaluateModchartFrame(chart.modchart, s.songTime, conductor.bpm, keyCount, modBeatFloat);
       const evShakeX =
         s.eventShakeTimer > 0 ? Math.sin(s.songTime * 0.095) * s.eventShakeIntensity : 0;
       const evShakeY =
@@ -2376,6 +3514,7 @@ export const PlayState: React.FC<PlayStateProps> = ({
         const ctx = canvas.getContext('2d', { alpha: false });
         if (ctx) {
           const rScale = p.renderScale ?? 1;
+          ctx.setTransform(1, 0, 0, 1, 0, 0);
           ctx.save();
           ctx.scale(rScale, rScale);
           ctx.imageSmoothingEnabled = p.antialiasing;
@@ -2385,25 +3524,23 @@ export const PlayState: React.FC<PlayStateProps> = ({
           const beatFrac = ((beatFloat % 1) + 1) % 1;
           const beatBounce = Math.max(0, 1 - beatFrac * 2.2);
 
-          const hasScreenTransform =
-            modFrame.screenAngleDeg !== 0 ||
-            modFrame.screenZoom !== 1 ||
-            modFrame.screenX !== 0 ||
-            modFrame.screenY !== 0;
-
-          ctx.fillStyle = stage.bgColor || '#05050A';
+          const renderStage = s.stageOverride || stage;
+          ctx.fillStyle = renderStage.bgColor || '#05050A';
           ctx.fillRect(0, 0, W, H);
           ctx.save();
-          if (hasScreenTransform) {
-            ctx.translate(W / 2 + modFrame.screenX, H / 2 + modFrame.screenY);
-            if (modFrame.screenAngleDeg !== 0) {
-              ctx.rotate((modFrame.screenAngleDeg * Math.PI) / 180);
-            }
-            if (modFrame.screenZoom !== 1) {
-              ctx.scale(modFrame.screenZoom, modFrame.screenZoom);
-            }
-            ctx.translate(-W / 2, -H / 2);
-          }
+          applyModchartScreenTransform(
+            ctx,
+            W,
+            H,
+            modFrame.screenX,
+            modFrame.screenY,
+            modFrame.screenAngleDeg,
+            modFrame.screenZoom,
+            modFrame.screenScaleX,
+            modFrame.screenScaleY,
+            modFrame.screenShearX,
+            modFrame.screenShearY
+          );
 
           // 1. World / Stage Camera (with Modchart + Event camShake, camRotate, camZoom)
           ctx.save();
@@ -2415,100 +3552,199 @@ export const PlayState: React.FC<PlayStateProps> = ({
           ctx.scale(totalCamZoom, totalCamZoom);
           ctx.translate(-W / 2, -H / 2);
 
+          const renderGf = s.gfCharOverride || gfChar;
+          const renderDad = s.dadCharOverride || dadChar;
+          const renderDad2 = s.dad2CharOverride || dad2Char;
+          const renderBf = s.bfCharOverride || bfChar;
+
           const computeAnimProg = (
+            char: CharacterConfig,
             pose: CharacterPose,
             holding: boolean,
-            holdTime: number,
+            holdLooping: boolean,
+            holdLoopElapsed: number,
             elapsed: number,
             dur: number
           ) => {
             if (pose === 'idle' || pose === 'danceLeft' || pose === 'danceRight') return beatFrac;
-            if (holding) {
-              // Oscillate briskly within opening open-mouth singing frames [0.06 .. 0.34] so long notes keep mouth open & alive
-              const cycle = (holdTime * 3.1) % 1;
-              const wave = cycle < 0.5 ? cycle * 2 : 2 - cycle * 2;
-              return 0.06 + wave * 0.28;
+            const safeDur = Math.max(0.12, dur);
+            if (holdLooping) {
+              return (holdLoopElapsed / safeDur) % 1;
             }
-            return Math.max(0, Math.min(0.99, elapsed / Math.max(0.25, dur)));
+            if (isCharAnimLooping(char, pose)) {
+              return (elapsed / safeDur) % 1;
+            }
+            if (holding && elapsed >= safeDur) {
+              return 0.999;
+            }
+            return Math.max(0, Math.min(0.999, elapsed / safeDur));
           };
           const bfProg = computeAnimProg(
+            renderBf,
             s.bfPose,
-            s.activeSustains.size > 0,
-            s.bfHoldTime,
+            s.bfIsHolding,
+            s.bfHoldLooping,
+            s.bfHoldLoopElapsed,
             s.bfPoseElapsed,
             s.bfPoseDur
           );
           const dadProg = computeAnimProg(
+            renderDad,
             s.dadPose,
-            s.oppActiveSustains.size > 0,
-            s.dadHoldTime,
+            s.dadIsHolding,
+            s.dadHoldLooping,
+            s.dadHoldLoopElapsed,
             s.dadPoseElapsed,
             s.dadPoseDur
           );
-          const gfProg = computeAnimProg(s.gfPose, false, 0, s.gfPoseElapsed, s.gfPoseDur);
+          const dad2Prog = renderDad2
+            ? computeAnimProg(
+                renderDad2,
+                s.dad2Pose,
+                s.dad2IsHolding,
+                s.dad2HoldLooping,
+                s.dad2HoldLoopElapsed,
+                s.dad2PoseElapsed,
+                s.dad2PoseDur
+              )
+            : 0;
+          const gfProg = computeAnimProg(renderGf, s.gfPose, false, false, 0, s.gfPoseElapsed, s.gfPoseDur);
 
-          const renderGf = s.gfCharOverride || gfChar;
-          const renderDad = s.dadCharOverride || dadChar;
-          const renderBf = s.bfCharOverride || bfChar;
+          const getShadersForSlot = (
+            slot: 'dad' | 'dad2' | 'bf' | 'gf' | 'companion',
+            charId: string
+          ): CharacterShaderConfig[] | undefined => {
+            if (!p.shadersEnabled || !song.characterShaders?.length) return undefined;
+            const cLower = charId.toLowerCase();
+            const matched = song.characterShaders.filter((sh) => {
+              if (sh.enabled === false || sh.filter === 'none') return false;
+              if (sh.songId && sh.songId !== song.id) return false;
+              if (sh.startTimeMs !== undefined && sh.startTimeMs > 0 && s.songTime < sh.startTimeMs) {
+                return false;
+              }
+              if (sh.endTimeMs !== undefined && sh.endTimeMs > 0 && s.songTime > sh.endTimeMs) {
+                return false;
+              }
+              if (sh.targetSlot && sh.targetSlot !== 'auto') {
+                return sh.targetSlot === slot;
+              }
+              return sh.characterId.toLowerCase() === cLower;
+            });
+            return matched.length > 0 ? matched : undefined;
+          };
 
-          const getShaderForChar = (charId: string) =>
-            song.characterShaders?.find(
-              (sh) => sh.characterId === charId && (!sh.songId || sh.songId === song.id)
-            );
-
-          drawStageLayers(ctx, stage, s.camX, s.camY, beatBounce, now / 1000, p.lowQuality);
-          if (!stage.hideGirlfriend) {
-            drawCharacter(ctx, renderGf, stage.gfPos.x, stage.gfPos.y, s.gfPose, beatBounce, s.camX * 0.9, s.camY * 0.9, gfProg, false, getShaderForChar(renderGf.id));
+          const shaderTimeSec = now / 1000;
+          drawStageLayers(ctx, renderStage, s.camX, s.camY, beatBounce, shaderTimeSec, p.lowQuality);
+          if (!renderStage.hideGirlfriend && renderDad.id.toLowerCase() !== renderGf.id.toLowerCase()) {
+            drawCharacter(ctx, renderGf, renderStage.gfPos.x, renderStage.gfPos.y, s.gfPose, beatBounce, s.camX * 0.9, s.camY * 0.9, gfProg, false, getShadersForSlot('gf', renderGf.id), shaderTimeSec);
           }
           if (extraCompanionInfo && extraCompanionInfo.owner === 'dad') {
             const compProg = computeAnimProg(
+              extraCompanionInfo.char,
               s.companionPose,
               s.companionIsHolding,
-              s.companionHoldTime,
+              s.companionHoldLooping,
+              s.companionHoldLoopElapsed,
               s.companionPoseElapsed,
               s.companionPoseDur
             );
             drawCharacter(
               ctx,
               extraCompanionInfo.char,
-              stage.dadPos.x + 170,
-              stage.dadPos.y - 8,
+              renderStage.dadPos.x + 170,
+              renderStage.dadPos.y - 8,
               s.companionPose,
               beatBounce,
               s.camX * 0.96,
               s.camY * 0.96,
               compProg,
               false,
-              getShaderForChar(extraCompanionInfo.char.id)
+              getShadersForSlot('companion', extraCompanionInfo.char.id),
+              shaderTimeSec,
+              s.companionIsHolding,
+              s.companionHoldTime
             );
           }
-          drawCharacter(ctx, renderDad, stage.dadPos.x, stage.dadPos.y, s.dadPose, beatBounce, s.camX, s.camY, dadProg, false, getShaderForChar(renderDad.id));
+          if (renderDad2) {
+            drawCharacter(
+              ctx,
+              renderDad2,
+              renderStage.dadPos.x - 165,
+              renderStage.dadPos.y - 16,
+              s.dad2Pose,
+              beatBounce,
+              s.camX * 0.96,
+              s.camY * 0.96,
+              dad2Prog,
+              false,
+              getShadersForSlot('dad2', renderDad2.id),
+              shaderTimeSec,
+              s.dad2IsHolding,
+              s.dad2HoldTime
+            );
+          }
+          drawCharacter(
+            ctx,
+            renderDad,
+            renderDad2 ? renderStage.dadPos.x + 32 : renderStage.dadPos.x,
+            renderStage.dadPos.y,
+            s.dadPose,
+            beatBounce,
+            s.camX,
+            s.camY,
+            dadProg,
+            false,
+            getShadersForSlot('dad', renderDad.id),
+            shaderTimeSec,
+            s.dadIsHolding,
+            s.dadHoldTime
+          );
           if (extraCompanionInfo && extraCompanionInfo.owner === 'bf') {
             const compProg = computeAnimProg(
+              extraCompanionInfo.char,
               s.companionPose,
               s.companionIsHolding,
-              s.companionHoldTime,
+              s.companionHoldLooping,
+              s.companionHoldLoopElapsed,
               s.companionPoseElapsed,
               s.companionPoseDur
             );
             drawCharacter(
               ctx,
               extraCompanionInfo.char,
-              stage.bfPos.x - 170,
-              stage.bfPos.y - 8,
+              renderStage.bfPos.x - 170,
+              renderStage.bfPos.y - 8,
               s.companionPose,
               beatBounce,
               s.camX * 0.96,
               s.camY * 0.96,
               compProg,
               true,
-              getShaderForChar(extraCompanionInfo.char.id)
+              getShadersForSlot('companion', extraCompanionInfo.char.id),
+              shaderTimeSec,
+              s.companionIsHolding,
+              s.companionHoldTime
             );
           }
-          drawCharacter(ctx, renderBf, stage.bfPos.x, stage.bfPos.y, s.bfPose, beatBounce, s.camX, s.camY, bfProg, true, getShaderForChar(renderBf.id));
-          drawStageForegroundLayers(ctx, stage, s.camX, s.camY, beatBounce, now / 1000, p.lowQuality);
+          drawCharacter(
+            ctx,
+            renderBf,
+            renderStage.bfPos.x,
+            renderStage.bfPos.y,
+            s.bfPose,
+            beatBounce,
+            s.camX,
+            s.camY,
+            bfProg,
+            true,
+            getShadersForSlot('bf', renderBf.id),
+            shaderTimeSec,
+            s.bfIsHolding,
+            s.bfHoldTime
+          );
+          drawStageForegroundLayers(ctx, renderStage, s.camX, s.camY, beatBounce, shaderTimeSec, p.lowQuality);
           ctx.restore();
-          drawStageScreenOverlays(ctx, stage, now / 1000);
+          drawStageScreenOverlays(ctx, renderStage, now / 1000);
 
           if (s.combo >= 25 && p.shadersEnabled && !p.lowQuality) {
             ctx.fillStyle = bfChar.healthIconColor || '#38BDF8';
@@ -2549,6 +3785,9 @@ export const PlayState: React.FC<PlayStateProps> = ({
           const hurtSheet = hurtNoteSheetRef.current;
           const instakillSheet = instakillNoteSheetRef.current;
           const activeNoteSkin = noteSkinRef.current;
+          const customRefDim = getCustomNoteSheetRefDim(customSheet);
+          const instakillRefDim = getCustomNoteSheetRefDim(instakillSheet);
+          const hurtRefDim = getCustomNoteSheetRefDim(hurtSheet);
 
           const getLaneGeom = (laneIdx: number) => {
             const isPlayer = laneIdx >= keyCount;
@@ -2620,7 +3859,17 @@ export const PlayState: React.FC<PlayStateProps> = ({
               if (
                 !customSheet ||
                 spec.isDiamond ||
-                !drawCustomNoteFrame(ctx, customSheet, frameToDraw, g.rx, g.ry, size, 0.92 * g.alpha, g.angleDeg)
+                !drawCustomNoteFrame(
+                  ctx,
+                  customSheet,
+                  frameToDraw,
+                  g.rx,
+                  g.ry,
+                  size,
+                  0.92 * g.alpha,
+                  g.angleDeg,
+                  customRefDim
+                )
               ) {
                 drawArrowShape(
                   ctx,
@@ -2639,15 +3888,18 @@ export const PlayState: React.FC<PlayStateProps> = ({
                   spec.isDiamond
                 );
               }
-              if (activeEngine === 'vslice' && s.oppActiveSustains.has(lane)) {
-                ctx.save();
-                ctx.strokeStyle = laneColor;
-                ctx.lineWidth = 4;
-                ctx.globalAlpha = 0.7 * g.alpha;
-                ctx.beginPath();
-                ctx.arc(g.rx, g.ry, (size * 0.54 + beatBounce * 8) * g.scale, 0, Math.PI * 2);
-                ctx.stroke();
-                ctx.restore();
+              if (s.oppActiveSustains.has(lane) && !p.reducedParticles) {
+                drawSustainHoldCover(
+                  ctx,
+                  g.rx,
+                  g.ry,
+                  noteSize * g.scale,
+                  laneColor,
+                  s.dadHoldTime,
+                  beatBounce,
+                  0.82 * g.alpha,
+                  activeEngine === 'vslice'
+                );
               }
             }
           }
@@ -2675,7 +3927,17 @@ export const PlayState: React.FC<PlayStateProps> = ({
             if (
               !customSheet ||
               spec.isDiamond ||
-              !drawCustomNoteFrame(ctx, customSheet, frameToDraw, g.rx, g.ry, size, g.alpha, g.angleDeg)
+              !drawCustomNoteFrame(
+                ctx,
+                customSheet,
+                frameToDraw,
+                g.rx,
+                g.ry,
+                size,
+                g.alpha,
+                g.angleDeg,
+                customRefDim
+              )
             ) {
               drawArrowShape(
                 ctx,
@@ -2695,17 +3957,18 @@ export const PlayState: React.FC<PlayStateProps> = ({
               );
             }
 
-            if (activeEngine === 'vslice' && s.activeSustains.has(lane)) {
-              ctx.save();
-              ctx.strokeStyle = '#FFFFFF';
-              ctx.fillStyle = `${laneColor}44`;
-              ctx.globalAlpha = g.alpha;
-              ctx.lineWidth = 4;
-              ctx.beginPath();
-              ctx.arc(g.rx, g.ry, (size * 0.56 + beatBounce * 10) * g.scale, 0, Math.PI * 2);
-              ctx.fill();
-              ctx.stroke();
-              ctx.restore();
+            if (s.activeSustains.has(lane) && !p.reducedParticles) {
+              drawSustainHoldCover(
+                ctx,
+                g.rx,
+                g.ry,
+                noteSize * g.scale,
+                laneColor,
+                s.bfHoldTime,
+                beatBounce,
+                g.alpha,
+                activeEngine === 'vslice'
+              );
             }
 
             // Keybind Hints on Player Strums
@@ -2748,11 +4011,16 @@ export const PlayState: React.FC<PlayStateProps> = ({
             const n = effectiveNotes[idx];
             const timeDiff = n.strumTime - renderTime;
             if (timeDiff > futureCutoff) break;
-            if (s.hitNoteIds.has(n.id) && !s.activeSustains.has(n.lane) && !s.oppActiveSustains.has(n.lane)) continue;
+            const safeLane = ((n.lane % keyCount) + keyCount) % keyCount;
+            const isHeldSustain = n.isPlayer
+              ? s.activeSustains.get(safeLane)?.id === n.id
+              : s.oppActiveSustains.get(safeLane)?.id === n.id;
+            const dropTime = n.isPlayer ? s.droppedSustainTimes.get(n.id) : undefined;
+            const isDroppedTail = dropTime !== undefined && n.sustainLength > 0;
+            if (s.hitNoteIds.has(n.id) && !isHeldSustain && !isDroppedTail) continue;
             if (!n.isPlayer && p.middlescroll) continue;
             if (timeDiff + n.sustainLength < pastCutoff) continue;
 
-            const safeLane = ((n.lane % keyCount) + keyCount) % keyCount;
             const spec = laneSpecs[safeLane];
             const laneIdx = (n.isPlayer ? keyCount : 0) + safeLane;
             const g = getLaneGeom(laneIdx);
@@ -2767,7 +4035,8 @@ export const PlayState: React.FC<PlayStateProps> = ({
               conductor.bpm,
               laneIdx,
               keyCount,
-              notePathOut
+              notePathOut,
+              modBeatFloat
             );
             const nx = g.rx + notePathOut.offsetX;
             const ny = g.ry + timeDiff * pxPerMs * g.scrollDir + notePathOut.offsetY;
@@ -2776,7 +4045,11 @@ export const PlayState: React.FC<PlayStateProps> = ({
             const noteAngle = g.angleDeg + notePathOut.angleDeg;
 
             if (n.sustainLength > 0) {
-              const startT = Math.max(n.strumTime, s.hitNoteIds.has(n.id) ? renderTime : n.strumTime);
+              const startT = isHeldSustain
+                ? Math.max(n.strumTime, renderTime)
+                : isDroppedTail
+                ? Math.max(n.strumTime, dropTime)
+                : n.strumTime;
               const endT = n.strumTime + n.sustainLength;
               if (endT > startT) {
                 const sustainW = Math.max(12, noteSize * 0.3) * g.scale;
@@ -2804,7 +4077,8 @@ export const PlayState: React.FC<PlayStateProps> = ({
                         conductor.bpm,
                         laneIdx,
                         keyCount,
-                        notePathOut
+                        notePathOut,
+                        modBeatFloat
                       );
                       sx += notePathOut.offsetX;
                       segY += notePathOut.offsetY;
@@ -2824,7 +4098,9 @@ export const PlayState: React.FC<PlayStateProps> = ({
                   ctx.moveTo(nx, y1);
                   ctx.lineTo(nx, endY);
                 }
-                const holdAlpha = Math.max(0.06, Math.min(1, g.alpha * (modFrame.hasNotePathFx ? 0.88 : 1)));
+                const holdAlpha =
+                  Math.max(0.06, Math.min(1, g.alpha * (modFrame.hasNotePathFx ? 0.88 : 1))) *
+                  (isDroppedTail ? 0.28 : 1);
                 // Outer ink border, vibrant body, glowing inner core ribbon
                 ctx.globalAlpha = 0.65 * holdAlpha;
                 ctx.strokeStyle = '#05050A';
@@ -2864,6 +4140,21 @@ export const PlayState: React.FC<PlayStateProps> = ({
               const size = noteSize * noteScale;
               const isInstakill = n.noteKind === 'instakill' || nt.hitAction === 'kill';
               const isHurt = !isInstakill && (n.noteKind === 'hurt' || nt.hitAction === 'damage');
+              if (isInstakill) {
+                const dangerPulse = 0.55 + 0.45 * Math.sin(s.songTime * 0.012);
+                ctx.save();
+                ctx.globalAlpha = noteAlpha * (n.isPlayer ? 0.52 + 0.34 * dangerPulse : 0.34 + 0.2 * dangerPulse);
+                ctx.strokeStyle = '#EF4444';
+                ctx.lineWidth = Math.max(2.5, size * 0.045);
+                if (!p.reducedParticles) {
+                  ctx.shadowColor = '#DC2626';
+                  ctx.shadowBlur = 10 + dangerPulse * 8;
+                }
+                ctx.beginPath();
+                ctx.arc(nx, ny, size * (0.49 + dangerPulse * 0.055), 0, Math.PI * 2);
+                ctx.stroke();
+                ctx.restore();
+              }
               if (nt.id !== 'normal') {
                 if (
                   isInstakill &&
@@ -2878,7 +4169,8 @@ export const PlayState: React.FC<PlayStateProps> = ({
                     ny,
                     size,
                     noteAlpha,
-                    noteAngle
+                    noteAngle,
+                    instakillRefDim
                   )
                 ) {
                   continue;
@@ -2896,7 +4188,8 @@ export const PlayState: React.FC<PlayStateProps> = ({
                     ny,
                     size,
                     noteAlpha,
-                    noteAngle
+                    noteAngle,
+                    hurtRefDim
                   )
                 ) {
                   continue;
@@ -2918,7 +4211,17 @@ export const PlayState: React.FC<PlayStateProps> = ({
               } else if (isInstakill) {
                 if (
                   !instakillSheet ||
-                  !drawCustomNoteFrame(ctx, instakillSheet, instakillSheet.notes[spec.poseIdx], nx, ny, size, noteAlpha, noteAngle)
+                  !drawCustomNoteFrame(
+                    ctx,
+                    instakillSheet,
+                    instakillSheet.notes[spec.poseIdx],
+                    nx,
+                    ny,
+                    size,
+                    noteAlpha,
+                    noteAngle,
+                    instakillRefDim
+                  )
                 ) {
                   drawCustomTypeNoteShape(
                     ctx,
@@ -2937,14 +4240,34 @@ export const PlayState: React.FC<PlayStateProps> = ({
               } else if (isHurt) {
                 if (
                   !hurtSheet ||
-                  !drawCustomNoteFrame(ctx, hurtSheet, hurtSheet.notes[spec.poseIdx], nx, ny, size, noteAlpha, noteAngle)
+                  !drawCustomNoteFrame(
+                    ctx,
+                    hurtSheet,
+                    hurtSheet.notes[spec.poseIdx],
+                    nx,
+                    ny,
+                    size,
+                    noteAlpha,
+                    noteAngle,
+                    hurtRefDim
+                  )
                 ) {
                   drawHurtNoteShape(ctx, nx, ny, spec.poseIdx, size, noteAlpha, noteAngle, spec.angleRad);
                 }
               } else if (
                 !customSheet ||
                 spec.isDiamond ||
-                !drawCustomNoteFrame(ctx, customSheet, customSheet.notes[spec.poseIdx], nx, ny, size, noteAlpha, noteAngle)
+                !drawCustomNoteFrame(
+                  ctx,
+                  customSheet,
+                  customSheet.notes[spec.poseIdx],
+                  nx,
+                  ny,
+                  size,
+                  noteAlpha,
+                  noteAngle,
+                  customRefDim
+                )
               ) {
                 drawArrowShape(
                   ctx,
@@ -2963,6 +4286,25 @@ export const PlayState: React.FC<PlayStateProps> = ({
                   spec.isDiamond
                 );
               }
+            }
+          }
+
+          if (splashSheetRef.current && s.spriteSplashes.length > 0) {
+            const splashSheet = splashSheetRef.current;
+            for (const sp of s.spriteSplashes) {
+              const g = getLaneGeom(keyCount + sp.lane);
+              const prog = Math.max(0, Math.min(0.999, 1 - sp.life / sp.maxLife));
+              const alpha = Math.min(0.92, (sp.life / sp.maxLife) * 1.4) * g.alpha;
+              drawNoteSplashFrame(
+                ctx,
+                splashSheet,
+                sp.poseIdx,
+                prog,
+                g.rx,
+                g.ry,
+                sp.noteSize * g.scale,
+                alpha
+              );
             }
           }
 
@@ -2987,98 +4329,110 @@ export const PlayState: React.FC<PlayStateProps> = ({
             ctx.restore();
           }
 
-          if (cfg.showComboPopup && s.popup) {
-            const popAge = 0.75 - s.popup.life;
-            const popScale = popAge < 0.08 ? 1.3 - (popAge / 0.08) * 0.3 : 1;
-            const popY = 302 - popAge * 48;
-            ctx.save();
-            ctx.translate(W * 0.52, popY);
-            ctx.rotate(-0.05);
-            ctx.scale(popScale, popScale);
-            ctx.globalAlpha = Math.min(1, s.popup.life * 2);
-            ctx.font = '400 56px "Lilita One", "Bricolage Grotesque", sans-serif';
-            ctx.textAlign = 'center';
-            ctx.lineJoin = 'round';
-            ctx.lineWidth = 8;
-            ctx.strokeStyle = '#000000';
-            ctx.strokeText(s.popup.text, 0, 0);
-            ctx.fillStyle = s.popup.color;
-            ctx.fillText(s.popup.text, 0, 0);
-            if (s.popup.combo >= 2) {
-              ctx.font = '400 40px "Lilita One", "JetBrains Mono", monospace';
-              const comboStr = String(s.popup.combo).padStart(3, '0');
-              ctx.lineWidth = 7;
-              ctx.strokeText(comboStr, 0, 42);
-              ctx.fillStyle = '#FFFFFF';
-              ctx.fillText(comboStr, 0, 42);
+          if (cfg.showComboPopup && s.popups.length > 0) {
+            for (let pi = 0; pi < s.popups.length; pi++) {
+              const pop = s.popups[pi];
+              const popAge = pop.maxLife - pop.life;
+              const isLatest = pi === s.popups.length - 1;
+              const popScale =
+                popAge < 0.075
+                  ? 1.32 - (popAge / 0.075) * 0.32
+                  : pop.isMilestone
+                  ? 1.12
+                  : 1;
+              const stackFade = isLatest ? 1 : 0.62;
+              ctx.save();
+              ctx.translate(pop.x, pop.y);
+              ctx.rotate(-0.045);
+              ctx.scale(popScale, popScale);
+              ctx.globalAlpha = Math.min(1, (pop.life / pop.maxLife) * 2.1) * stackFade;
+              ctx.font = '400 54px "Lilita One", "Bricolage Grotesque", sans-serif';
+              ctx.textAlign = 'center';
+              ctx.lineJoin = 'round';
+              ctx.lineWidth = 8;
+              ctx.strokeStyle = '#000000';
+              ctx.strokeText(pop.text, 0, 0);
+              ctx.fillStyle = pop.color;
+              ctx.fillText(pop.text, 0, 0);
+              if (pop.combo >= 2 && isLatest) {
+                ctx.font = '400 40px "Lilita One", "JetBrains Mono", monospace';
+                const comboStr = String(pop.combo).padStart(3, '0');
+                ctx.lineWidth = 7;
+                ctx.strokeText(comboStr, 0, 42);
+                ctx.fillStyle = pop.isMilestone ? '#FACC15' : '#FFFFFF';
+                ctx.fillText(comboStr, 0, 42);
+              }
+              if (cfg.showHitErrorBar && isLatest && pop.msDiff !== undefined) {
+                const rawMs = pop.msDiff;
+                const msTag =
+                  Math.abs(rawMs) < 0.05
+                    ? '0ms'
+                    : Math.abs(rawMs) < 1
+                    ? `${Math.abs(rawMs).toFixed(1)}ms`
+                    : `${Math.round(rawMs) > 0 ? '+' : ''}${Math.round(rawMs)}ms ${rawMs < 0 ? 'EARLY' : 'LATE'}`;
+                ctx.font = '700 14px "JetBrains Mono", monospace';
+                ctx.lineWidth = 4;
+                ctx.strokeText(msTag, 0, 68);
+                ctx.fillStyle = pop.color;
+                ctx.fillText(msTag, 0, 68);
+              }
+              ctx.restore();
             }
-            if (cfg.showHitErrorBar && s.popup.msDiff !== undefined) {
-              const rawMs = s.popup.msDiff;
-              const msTag =
-                Math.abs(rawMs) < 0.05
-                  ? '0ms'
-                  : Math.abs(rawMs) < 1
-                  ? `${Math.abs(rawMs).toFixed(1)}ms`
-                  : `${Math.round(rawMs) > 0 ? '+' : ''}${Math.round(rawMs)}ms ${rawMs < 0 ? 'EARLY' : 'LATE'}`;
-              ctx.font = '700 14px "JetBrains Mono", monospace';
-              ctx.lineWidth = 4;
-              ctx.strokeText(msTag, 0, 68);
-              ctx.fillStyle = s.popup.color;
-              ctx.fillText(msTag, 0, 68);
-            }
-            ctx.restore();
           }
 
           ctx.restore(); // End Modchart HUD Transform
 
-          // 3. Health Bar & Engine-Authentic Icons (smoothly damped)
+          // 3. Health Bar & Engine-Authentic Icons (supports imported custom health bars, smooth damping & Change Character events)
           if (cfg.showHealthBar) {
             const barY = p.downscroll ? 66 : 644;
-            const barW = 590;
-            const barH = 19;
-            const barX = (W - barW) / 2;
             const bfPercent = Math.max(0, Math.min(1, s.displayHealth / 2));
+            const activeHealthBar = song.healthBar || cfg.customHealthBar || null;
 
             ctx.save();
-            ctx.fillStyle = '#000000';
-            ctx.fillRect(barX - 5, barY - 5, barW + 10, barH + 10);
-            ctx.fillStyle = dadChar.healthIconColor || '#AF66CE';
-            ctx.fillRect(barX, barY, barW * (1 - bfPercent), barH);
-            ctx.fillStyle = bfChar.healthIconColor || '#31B0D1';
-            ctx.fillRect(barX + barW * (1 - bfPercent), barY, barW * bfPercent, barH);
-            // Classic subtle top shine along the health bar
-            ctx.fillStyle = 'rgba(255, 255, 255, 0.22)';
-            ctx.fillRect(barX, barY, barW, 4);
+            const hbRect = drawCustomHealthBar(ctx, {
+              centerX: W / 2,
+              barY,
+              bfPercent,
+              dadColor: renderDad.healthIconColor || '#AF66CE',
+              bfColor: renderBf.healthIconColor || '#31B0D1',
+              customBar: activeHealthBar,
+              fallbackWidth: 590,
+              fallbackHeight: 19,
+            });
 
-            const dividerX = barX + barW * (1 - bfPercent);
+            const dividerX = hbRect.barX + hbRect.barW * (1 - bfPercent);
+            const iconCenterY = hbRect.barY + hbRect.barH / 2;
             const iconScale = 1 + beatBounce * 0.18;
 
             const drawIcon = (
               x: number,
               charCfg: CharacterConfig,
-              danger: boolean,
+              iconState: HealthIconState,
               flipIcon: boolean
             ) => {
+              const danger = iconState === 'danger';
               const jitterX = danger ? Math.sin(now * 0.045) * 3.5 : 0;
               const jitterY = danger ? Math.cos(now * 0.06) * 2.5 : 0;
               ctx.save();
-              ctx.translate(x + jitterX, barY + barH / 2 + jitterY);
+              ctx.translate(x + jitterX, iconCenterY + jitterY);
               ctx.scale((flipIcon ? -1 : 1) * iconScale, iconScale);
-              const iconImg = getCachedImage(charCfg.iconUrl);
-              if (iconImg && iconImg.naturalWidth >= 100) {
-                const halfW = iconImg.naturalWidth / 2;
-                const srcX = danger && iconImg.naturalWidth >= iconImg.naturalHeight * 1.5 ? halfW : 0;
-                const srcW = iconImg.naturalWidth >= iconImg.naturalHeight * 1.5 ? halfW : iconImg.naturalWidth;
-                ctx.drawImage(iconImg, srcX, 0, srcW, iconImg.naturalHeight, -35, -35, 70, 70);
-                ctx.restore();
-                return;
-              }
-              drawProceduralHealthIcon(ctx, charCfg, danger, 25);
+              drawHealthIcon(ctx, charCfg, iconState, 70, now / 1000);
               ctx.restore();
             };
 
-            drawIcon(dividerX - 35, dadChar, bfPercent > 0.8, false);
-            drawIcon(dividerX + 35, bfChar, bfPercent < 0.2, true);
+            const dadState: HealthIconState =
+              bfPercent > 0.8 ? 'danger' : bfPercent < 0.2 ? 'winning' : 'normal';
+            const bfState: HealthIconState =
+              bfPercent < 0.2 ? 'danger' : bfPercent > 0.8 ? 'winning' : 'normal';
+            if (renderDad2) {
+              ctx.save();
+              ctx.translate(dividerX - 78, iconCenterY - 4);
+              ctx.scale(iconScale * 0.86, iconScale * 0.86);
+              drawHealthIcon(ctx, renderDad2, dadState, 70, now / 1000);
+              ctx.restore();
+            }
+            drawIcon(dividerX - 35, renderDad, dadState, false);
+            drawIcon(dividerX + 35, renderBf, bfState, true);
             ctx.restore();
           }
 
@@ -3181,25 +4535,197 @@ export const PlayState: React.FC<PlayStateProps> = ({
             }
             ctx.restore();
           }
+
+          // 5. Break / Intro Countdown Timer (centered over the player's lane area during >= 3.5s rests)
+          if (
+            stemsReady &&
+            !pausedRef.current &&
+            !blueballedRef.current &&
+            s.countdownDone &&
+            !s.ended &&
+            playerBreakIntervals.length > 0
+          ) {
+            let activeBreak: { start: number; end: number; kind: 'INTRO' | 'BREAK' } | null = null;
+            for (let i = 0; i < playerBreakIntervals.length; i++) {
+              const bi = playerBreakIntervals[i];
+              if (s.songTime < bi.start) break;
+              if (s.songTime <= bi.end) {
+                activeBreak = bi;
+                break;
+              }
+            }
+            if (activeBreak) {
+              const entryDelay = activeBreak.kind === 'INTRO' ? 0 : 350;
+              const elapsedMs = s.songTime - activeBreak.start;
+              const remainingMs = activeBreak.end - s.songTime;
+              const effectiveDuration = Math.max(1, activeBreak.end - activeBreak.start - entryDelay);
+              if (elapsedMs >= entryDelay && remainingMs > 200) {
+                const fadeIn = Math.min(1, (elapsedMs - entryDelay) / 220);
+                const fadeOut = Math.min(1, (remainingMs - 200) / 300);
+                const breakAlpha = Math.max(0, Math.min(1, Math.min(fadeIn, fadeOut)));
+                const ratio = Math.max(0, Math.min(1, remainingMs / effectiveDuration));
+                const urgent = remainingMs < 1500;
+                const pulse = urgent ? 0.5 + 0.5 * Math.sin(s.songTime * 0.016) : 0;
+
+                const playerCenterX = layout.playerStartX + ((keyCount - 1) * layout.laneWidth) / 2;
+                const timerY = p.downscroll ? 320 : 385;
+                const barW = Math.min(260, Math.max(168, keyCount * layout.laneWidth * 0.58));
+                const barH = 8;
+                const panelW = barW + 28;
+                const panelH = 54;
+                const secText = `${(remainingMs / 1000).toFixed(1)}s`;
+
+                ctx.save();
+                ctx.globalAlpha = breakAlpha;
+                ctx.fillStyle = 'rgba(9, 9, 18, 0.72)';
+                ctx.strokeStyle = urgent
+                  ? `rgba(251, 191, 36, ${0.55 + pulse * 0.35})`
+                  : 'rgba(148, 163, 184, 0.35)';
+                ctx.lineWidth = 1.5;
+                ctx.beginPath();
+                ctx.roundRect(playerCenterX - panelW / 2, timerY - panelH / 2, panelW, panelH, 10);
+                ctx.fill();
+                ctx.stroke();
+
+                ctx.font = '800 11px Inter, system-ui, sans-serif';
+                ctx.textBaseline = 'middle';
+                ctx.textAlign = 'left';
+                ctx.fillStyle = urgent ? '#FDE68A' : '#CBD5E1';
+                ctx.fillText(activeBreak.kind, playerCenterX - barW / 2, timerY - 11);
+
+                ctx.font = '800 16px ui-monospace, SFMono-Regular, Menlo, monospace';
+                ctx.textAlign = 'right';
+                ctx.fillStyle = urgent ? '#FBBF24' : '#F8FAFC';
+                ctx.fillText(secText, playerCenterX + barW / 2, timerY - 11);
+
+                ctx.fillStyle = 'rgba(255, 255, 255, 0.14)';
+                ctx.beginPath();
+                ctx.roundRect(playerCenterX - barW / 2, timerY + 6, barW, barH, 4);
+                ctx.fill();
+
+                ctx.fillStyle = urgent ? '#F59E0B' : '#38BDF8';
+                ctx.beginPath();
+                ctx.roundRect(playerCenterX - barW / 2, timerY + 6, barW * ratio, barH, 4);
+                ctx.fill();
+                ctx.restore();
+              }
+            }
+          }
+          // 6. Space-to-Dodge Punch Warning Graphic + Timing Gauge (uses imported event art if available!)
+          if (s.punchFlashTimer > 0 && p.flashingLights) {
+            ctx.save();
+            const fAlpha = Math.min(0.45, s.punchFlashTimer * 1.45);
+            ctx.fillStyle = `rgba(239, 68, 68, ${fAlpha})`;
+            ctx.fillRect(0, 0, W, H);
+            ctx.restore();
+          }
+          if (stemsReady && !pausedRef.current && !blueballedRef.current && s.countdownDone && !s.ended) {
+            let warnPunch: PendingPunchStrike | null = null;
+            for (let pi = 0; pi < s.pendingPunches.length; pi++) {
+              const pn = s.pendingPunches[pi];
+              if (pn.resolved) continue;
+              if (s.songTime >= pn.hitMs - pn.telegraphMs && s.songTime <= pn.hitMs + 200) {
+                warnPunch = pn;
+                break;
+              }
+              if (s.songTime < pn.hitMs - pn.telegraphMs) break;
+            }
+            if (warnPunch) {
+              const remMs = Math.max(0, warnPunch.hitMs - s.songTime);
+              const progress = Math.max(0, Math.min(1, 1 - remMs / Math.max(1, warnPunch.telegraphMs)));
+              const pulse = 0.5 + 0.5 * Math.sin(s.songTime * 0.032);
+              const urgent = remMs <= 260;
+              const cx = W * 0.5;
+              const cy = 240;
+
+              ctx.save();
+              // Warning halo ring
+              ctx.strokeStyle = urgent ? `rgba(239, 68, 68, ${0.7 + pulse * 0.3})` : `rgba(250, 204, 21, ${0.65 + pulse * 0.3})`;
+              ctx.lineWidth = 6;
+              ctx.beginPath();
+              ctx.arc(cx, cy, 86 + (1 - progress) * 44, 0, Math.PI * 2);
+              ctx.stroke();
+
+              // Render imported punch event artwork if present, else draw crisp vector boxing glove/alert badge
+              const artImg = punchArtImgRef.current;
+              const artFr = punchFrameRef.current;
+              if (artImg && artImg.complete && artImg.naturalWidth > 0) {
+                const sw = artFr ? artFr.width : artImg.naturalWidth;
+                const sh = artFr ? artFr.height : artImg.naturalHeight;
+                const sx = artFr ? artFr.x : 0;
+                const sy = artFr ? artFr.y : 0;
+                const aspect = sw / Math.max(1, sh);
+                const maxDim = 152 + pulse * 10;
+                const dw = aspect >= 1 ? maxDim : maxDim * aspect;
+                const dh = aspect >= 1 ? maxDim / aspect : maxDim;
+                ctx.drawImage(artImg, sx, sy, sw, sh, cx - dw / 2, cy - dh / 2, dw, dh);
+              } else {
+                const sc = 1 + pulse * 0.08;
+                ctx.save();
+                ctx.translate(cx, cy);
+                ctx.scale(sc, sc);
+                ctx.fillStyle = urgent ? '#EF4444' : '#F43F5E';
+                ctx.strokeStyle = '#FFFFFF';
+                ctx.lineWidth = 5;
+                ctx.beginPath();
+                ctx.roundRect(-52, -46, 104, 92, 26);
+                ctx.fill();
+                ctx.stroke();
+                ctx.fillStyle = '#FFFFFF';
+                ctx.font = '900 58px "Plus Jakarta Sans", sans-serif';
+                ctx.textAlign = 'center';
+                ctx.textBaseline = 'middle';
+                ctx.fillText('!', 0, 2);
+                ctx.restore();
+              }
+
+              // Shrinking timing bar
+              const barW = 240;
+              const barH = 12;
+              ctx.fillStyle = 'rgba(0, 0, 0, 0.72)';
+              ctx.beginPath();
+              ctx.roundRect(cx - barW / 2 - 3, cy + 92, barW + 6, barH + 6, 6);
+              ctx.fill();
+              ctx.fillStyle = urgent ? '#EF4444' : '#FACC15';
+              ctx.beginPath();
+              ctx.roundRect(cx - barW / 2, cy + 95, barW * (1 - progress), barH, 4);
+              ctx.fill();
+
+              // Bold callout label
+              ctx.font = '900 26px "Plus Jakarta Sans", sans-serif';
+              ctx.textAlign = 'center';
+              ctx.textBaseline = 'middle';
+              ctx.lineWidth = 6;
+              ctx.strokeStyle = '#09090B';
+              const callout = isTouchDevice ? 'TAP DODGE!' : 'PRESS SPACE TO DODGE!';
+              ctx.strokeText(callout, cx, cy + 128);
+              ctx.fillStyle = urgent ? '#FCA5A5' : '#FEF08A';
+              ctx.fillText(callout, cx, cy + 128);
+              ctx.restore();
+            }
+          }
+
           ctx.restore(); // End Full-Screen Modchart Transform
           ctx.restore(); // End renderScale transform
+          const mergedPostFx =
+            s.eventBlackBarsCurrent > 0.01
+              ? {
+                  ...modFrame.postFx,
+                  cinemaBars: Math.max(modFrame.postFx.cinemaBars, s.eventBlackBarsCurrent),
+                }
+              : modFrame.postFx;
+          applyModchartPostFx(
+            canvas,
+            ctx,
+            mergedPostFx,
+            s.songTime,
+            beatBounce,
+            p.flashingLights
+          );
         }
       }
 
-      // Snap 0.1ms tap-flash receptors back immediately after rendering the single hit frame (sustains hold normally)
-      for (let i = 0; i < keyCount; i++) {
-        if (s.oppTapFlash[i] && !s.oppActiveSustains.has(i)) {
-          s.oppReceptorGlow[i] = 0;
-          s.oppReceptorScale[i] = 1;
-          s.oppTapFlash[i] = false;
-        }
-        if (s.botplayTapFlash[i] && !s.activeSustains.has(i)) {
-          s.receptorGlow[i] = 0;
-          s.receptorScale[i] = 1;
-          s.botplayTapFlash[i] = false;
-        }
-      }
-
+      // Cleanly clear expired confirm timers when loops finish
       hudSyncTimer += dt;
       if (hudSyncTimer >= 0.08) {
         hudSyncTimer = 0;
@@ -3236,6 +4762,7 @@ export const PlayState: React.FC<PlayStateProps> = ({
     chart.events,
     chart.modchart,
     effectiveNotes,
+    dad2Char,
     dadChar,
     difficulty,
     gfChar,
@@ -3247,8 +4774,10 @@ export const PlayState: React.FC<PlayStateProps> = ({
     noteTypeMap,
     onFinish,
     playbackRate,
+    playerBreakIntervals,
     registerJudgement,
     restartNonce,
+    song.dad2SyncMode,
     song.id,
     song.instBuffer,
     song.synthPreset,
@@ -3281,9 +4810,81 @@ export const PlayState: React.FC<PlayStateProps> = ({
     hudState.songTime < firstNoteMs - 1700;
 
   const renderScale = prefs.renderScale ?? 1;
+  const hitboxMode = prefs.mobileHitboxes || 'auto';
+  const showMobileHitboxes =
+    hitboxMode === 'on' || (hitboxMode === 'auto' && isTouchDevice);
+  const hitboxStyle = prefs.mobileHitboxStyle || 'psych';
+  const hitboxAlpha = Math.max(0.2, Math.min(0.9, prefs.hitboxAlpha ?? 0.55));
+  const fillHexAlpha = Math.round(hitboxAlpha * 220)
+    .toString(16)
+    .padStart(2, '0');
+  const midHexAlpha = Math.round(hitboxAlpha * 110)
+    .toString(16)
+    .padStart(2, '0');
+
+  const leftPadCount = Math.floor(keyCount / 2);
+  const hasCenterPad = keyCount % 2 === 1;
+  const centerPadLane = leftPadCount;
+  const rightPadStart = leftPadCount + (hasCenterPad ? 1 : 0);
+  const rightPadCount = keyCount - rightPadStart;
+
+  const renderFnfMobileButton = (spec: (typeof laneSpecs)[number], isCenterSpecial: boolean = false) => {
+    const isPressed = Boolean(activeHitboxLanes[spec.lane]);
+    const laneHex = spec.color || '#38BDF8';
+    const rotDeg =
+      spec.poseIdx === 0 ? -90 : spec.poseIdx === 1 ? 180 : spec.poseIdx === 2 ? 0 : 90;
+    return (
+      <div
+        key={spec.lane}
+        className={`relative flex-1 h-full rounded-2xl border-2 flex flex-col items-center justify-center transition-transform duration-75 pointer-events-none ${
+          isPressed ? 'scale-95' : 'scale-100'
+        }`}
+        style={{
+          backgroundColor: isPressed ? `${laneHex}${fillHexAlpha}` : 'rgba(8, 10, 20, 0.36)',
+          borderColor: isPressed ? '#FFFFFF' : `${laneHex}CC`,
+          boxShadow: isPressed
+            ? `0 0 22px ${laneHex}AA, inset 0 0 18px ${laneHex}99`
+            : `inset 0 0 12px ${laneHex}28`,
+        }}
+      >
+        {isCenterSpecial ? (
+          <svg
+            viewBox="0 0 48 48"
+            className="w-9 h-9 sm:w-11 sm:h-11"
+            fill={isPressed ? '#FFFFFF' : laneHex}
+            stroke="#000000"
+            strokeWidth="3"
+          >
+            <polygon points="24,5 43,24 24,43 5,24" />
+          </svg>
+        ) : (
+          <svg
+            viewBox="0 0 48 48"
+            className="w-10 h-10 sm:w-12 sm:h-12"
+            style={{ transform: `rotate(${rotDeg}deg)` }}
+            fill={isPressed ? '#FFFFFF' : laneHex}
+            stroke="#000000"
+            strokeWidth="3"
+            strokeLinejoin="round"
+          >
+            <polygon points="24,5 42,24 31,24 31,42 17,42 17,24 6,24" />
+          </svg>
+        )}
+        <span
+          className="mt-1 text-[10px] font-display font-extrabold uppercase tracking-wider"
+          style={{ color: isPressed ? '#FFFFFF' : `${laneHex}EE` }}
+        >
+          {spec.shortLabel}
+        </span>
+      </div>
+    );
+  };
 
   return (
-    <div className="relative w-full h-screen bg-black overflow-hidden select-none flex items-center justify-center">
+    <div
+      className="relative w-full h-[100dvh] bg-black overflow-hidden select-none flex items-center justify-center"
+      style={{ touchAction: 'none' }}
+    >
       <canvas
         ref={canvasRef}
         width={Math.round(1280 * renderScale)}
@@ -3292,7 +4893,7 @@ export const PlayState: React.FC<PlayStateProps> = ({
       />
 
       {/* Top HUD Bar (Engine-Authentic) */}
-      <div className="absolute top-3 left-4 right-4 flex items-center justify-between pointer-events-none">
+      <div className="absolute top-3 left-4 right-4 z-20 flex items-center justify-between pointer-events-none">
         <div className="flex items-center gap-3 pointer-events-auto">
           <button
             type="button"
@@ -3355,6 +4956,23 @@ export const PlayState: React.FC<PlayStateProps> = ({
         </div>
       </div>
 
+      {/* Audio Unlock Prompt if browser blocked autoplay before user gesture */}
+      {audioSuspended && stemsReady && !paused && !blueballed && (
+        <div className="absolute top-14 left-1/2 -translate-x-1/2 z-20">
+          <button
+            type="button"
+            onClick={() => {
+              const ctx = audioEngine.ensureContext();
+              if (ctx.state === 'running') setAudioSuspended(false);
+              else ctx.resume().then(() => setAudioSuspended(false)).catch(() => {});
+            }}
+            className="px-4 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 border-2 border-black text-xs font-display font-extrabold text-slate-950 shadow-lg whitespace-nowrap animate-pulse"
+          >
+            CLICK OR PRESS ANY KEY TO ENABLE SOUND
+          </button>
+        </div>
+      )}
+
       {/* Skip Intro Prompt */}
       {canSkipIntro && (
         <div className="absolute bottom-24 left-1/2 -translate-x-1/2 z-20">
@@ -3363,7 +4981,7 @@ export const PlayState: React.FC<PlayStateProps> = ({
             onClick={skipIntro}
             className="px-4 py-2 rounded-lg bg-black/75 hover:bg-black/90 border border-cyan-400/60 text-xs font-display font-extrabold tracking-wider text-cyan-300 shadow-lg transition-transform active:scale-95 whitespace-nowrap"
           >
-            PRESS SPACE TO SKIP INTRO
+            {isTouchDevice ? 'TAP TO SKIP INTRO' : 'PRESS SPACE TO SKIP INTRO'}
           </button>
         </div>
       )}
@@ -3402,32 +5020,254 @@ export const PlayState: React.FC<PlayStateProps> = ({
         </div>
       )}
 
-      {/* Multi-Touch Mobile / Tablet Landscape Controls (dynamic 4K..9K) */}
-      <div
-        className="md:hidden absolute bottom-6 left-4 right-4 grid gap-2 pointer-events-auto"
-        style={{ gridTemplateColumns: `repeat(${keyCount}, minmax(0, 1fr))` }}
-      >
-        {laneSpecs.map((spec) => (
-          <button
-            key={spec.lane}
-            type="button"
-            onTouchStart={(e) => {
+      {/* Tappable Mobile Space-to-Dodge Button during Punch Events */}
+      {showMobileHitboxes && dodgePromptActive && stemsReady && !paused && !blueballed && (
+        <button
+          type="button"
+          onPointerDown={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            triggerSpaceDodge();
+          }}
+          className="absolute left-1/2 top-[22%] -translate-x-1/2 z-30 px-8 py-4 rounded-2xl bg-rose-600/90 active:scale-95 border-4 border-yellow-300 shadow-[0_0_32px_rgba(244,63,94,0.85)] font-display font-black text-2xl tracking-wider text-white animate-pulse select-none"
+          style={{ touchAction: 'none' }}
+        >
+          DODGE!
+        </button>
+      )}
+
+      {/* Psych Engine Full-Screen Multi-Touch Hitboxes (4K..9K) */}
+      {showMobileHitboxes && hitboxStyle === 'psych' && stemsReady && !paused && !blueballed && (
+        <div
+          ref={hitboxOverlayRef}
+          onPointerDown={(e) => {
+            e.preventDefault();
+            try {
+              e.currentTarget.setPointerCapture(e.pointerId);
+            } catch {}
+            const lane = laneFromPointerX(e.clientX);
+            activePointersRef.current.set(e.pointerId, lane);
+            syncHitboxPointers(e.timeStamp);
+          }}
+          onPointerMove={(e) => {
+            if (!activePointersRef.current.has(e.pointerId)) return;
+            const prevLane = activePointersRef.current.get(e.pointerId);
+            const nextLane = laneFromPointerX(e.clientX);
+            if (nextLane !== prevLane) {
+              activePointersRef.current.set(e.pointerId, nextLane);
+              syncHitboxPointers(e.timeStamp);
+            }
+          }}
+          onPointerUp={(e) => {
+            if (!activePointersRef.current.has(e.pointerId)) return;
+            activePointersRef.current.delete(e.pointerId);
+            try {
+              if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                e.currentTarget.releasePointerCapture(e.pointerId);
+              }
+            } catch {}
+            syncHitboxPointers(e.timeStamp);
+          }}
+          onPointerCancel={(e) => {
+            if (!activePointersRef.current.has(e.pointerId)) return;
+            activePointersRef.current.delete(e.pointerId);
+            syncHitboxPointers(e.timeStamp);
+          }}
+          onLostPointerCapture={(e) => {
+            if (!activePointersRef.current.has(e.pointerId)) return;
+            activePointersRef.current.delete(e.pointerId);
+            syncHitboxPointers(e.timeStamp);
+          }}
+          onContextMenu={(e) => e.preventDefault()}
+          className="absolute inset-0 z-10 grid select-none"
+          style={{
+            gridTemplateColumns: `repeat(${keyCount}, minmax(0, 1fr))`,
+            touchAction: 'none',
+          }}
+        >
+          {laneSpecs.map((spec, idx) => {
+            const isPressed = Boolean(activeHitboxLanes[spec.lane]);
+            const laneHex = spec.color || '#38BDF8';
+            return (
+              <div
+                key={spec.lane}
+                className={`relative h-full flex flex-col justify-end items-center pb-3 pointer-events-none ${
+                  idx < keyCount - 1 ? 'border-r border-white/10' : ''
+                }`}
+                style={{
+                  background: isPressed
+                    ? `linear-gradient(to top, ${laneHex}${fillHexAlpha} 0%, ${laneHex}${midHexAlpha} 50%, ${laneHex}14 100%)`
+                    : 'transparent',
+                  boxShadow: isPressed
+                    ? `inset 0 0 28px ${laneHex}99, inset 0 -6px 0 ${laneHex}`
+                    : 'inset 0 -3px 0 rgba(255,255,255,0.12)',
+                }}
+              >
+                <div
+                  className="px-2.5 py-1 rounded-md border text-[11px] font-display font-extrabold uppercase tracking-wider"
+                  style={{
+                    borderColor: isPressed ? laneHex : `${laneHex}55`,
+                    color: isPressed ? '#FFFFFF' : `${laneHex}CC`,
+                    backgroundColor: isPressed ? `${laneHex}66` : 'rgba(5, 6, 12, 0.32)',
+                    opacity: isPressed ? 1 : 0.65,
+                  }}
+                >
+                  {spec.shortLabel}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* FNF Mobile Port Split-Thumb Arrow Hitboxes (4K..9K) */}
+      {showMobileHitboxes && hitboxStyle === 'fnf_mobile' && stemsReady && !paused && !blueballed && (
+        <div
+          className="absolute inset-0 z-10 pointer-events-none select-none"
+          onContextMenu={(e) => e.preventDefault()}
+        >
+          {/* Left Thumb Cluster (Left, Down, ...) */}
+          <div
+            onPointerDown={(e) => {
               e.preventDefault();
-              handleLanePress(spec.lane, e.timeStamp);
+              try {
+                e.currentTarget.setPointerCapture(e.pointerId);
+              } catch {}
+              const rect = e.currentTarget.getBoundingClientRect();
+              const ratio = (e.clientX - rect.left) / Math.max(1, rect.width);
+              const lane = Math.max(0, Math.min(leftPadCount - 1, Math.floor(ratio * leftPadCount)));
+              activePointersRef.current.set(e.pointerId, lane);
+              syncHitboxPointers(e.timeStamp);
             }}
-            onTouchEnd={(e) => {
-              e.preventDefault();
-              handleLaneRelease(spec.lane);
+            onPointerMove={(e) => {
+              if (!activePointersRef.current.has(e.pointerId)) return;
+              const rect = e.currentTarget.getBoundingClientRect();
+              const ratio = (e.clientX - rect.left) / Math.max(1, rect.width);
+              const nextLane = Math.max(0, Math.min(leftPadCount - 1, Math.floor(ratio * leftPadCount)));
+              if (nextLane !== activePointersRef.current.get(e.pointerId)) {
+                activePointersRef.current.set(e.pointerId, nextLane);
+                syncHitboxPointers(e.timeStamp);
+              }
             }}
-            onMouseDown={(e) => handleLanePress(spec.lane, e.timeStamp)}
-            onMouseUp={() => handleLaneRelease(spec.lane)}
-            className="h-16 rounded-xl font-display font-extrabold text-xs text-white border-2 border-black/80 active:scale-95"
-            style={{ backgroundColor: `${spec.color}AA` }}
+            onPointerUp={(e) => {
+              if (!activePointersRef.current.has(e.pointerId)) return;
+              activePointersRef.current.delete(e.pointerId);
+              try {
+                if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                  e.currentTarget.releasePointerCapture(e.pointerId);
+                }
+              } catch {}
+              syncHitboxPointers(e.timeStamp);
+            }}
+            onPointerCancel={(e) => {
+              if (!activePointersRef.current.has(e.pointerId)) return;
+              activePointersRef.current.delete(e.pointerId);
+              syncHitboxPointers(e.timeStamp);
+            }}
+            onLostPointerCapture={(e) => {
+              if (!activePointersRef.current.has(e.pointerId)) return;
+              activePointersRef.current.delete(e.pointerId);
+              syncHitboxPointers(e.timeStamp);
+            }}
+            className={`absolute left-3 bottom-3 ${
+              hasCenterPad ? 'w-[39%]' : 'w-[42%]'
+            } max-w-[340px] h-[38%] max-h-[240px] min-h-[120px] flex gap-1.5 pointer-events-auto`}
+            style={{ touchAction: 'none' }}
           >
-            {spec.shortLabel}
-          </button>
-        ))}
-      </div>
+            {laneSpecs.slice(0, leftPadCount).map((spec) => renderFnfMobileButton(spec, false))}
+          </div>
+
+          {/* Center Pad for odd key counts (5K, 7K, 9K) */}
+          {hasCenterPad && laneSpecs[centerPadLane] && (
+            <div
+              onPointerDown={(e) => {
+                e.preventDefault();
+                try {
+                  e.currentTarget.setPointerCapture(e.pointerId);
+                } catch {}
+                activePointersRef.current.set(e.pointerId, centerPadLane);
+                syncHitboxPointers(e.timeStamp);
+              }}
+              onPointerUp={(e) => {
+                if (!activePointersRef.current.has(e.pointerId)) return;
+                activePointersRef.current.delete(e.pointerId);
+                try {
+                  if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                    e.currentTarget.releasePointerCapture(e.pointerId);
+                  }
+                } catch {}
+                syncHitboxPointers(e.timeStamp);
+              }}
+              onPointerCancel={(e) => {
+                if (!activePointersRef.current.has(e.pointerId)) return;
+                activePointersRef.current.delete(e.pointerId);
+                syncHitboxPointers(e.timeStamp);
+              }}
+              onLostPointerCapture={(e) => {
+                if (!activePointersRef.current.has(e.pointerId)) return;
+                activePointersRef.current.delete(e.pointerId);
+                syncHitboxPointers(e.timeStamp);
+              }}
+              className="absolute left-1/2 -translate-x-1/2 bottom-3 w-[13%] min-w-[68px] max-w-[112px] h-[29%] max-h-[180px] min-h-[96px] flex pointer-events-auto"
+              style={{ touchAction: 'none' }}
+            >
+              {renderFnfMobileButton(laneSpecs[centerPadLane], true)}
+            </div>
+          )}
+
+          {/* Right Thumb Cluster (Up, Right, ...) */}
+          <div
+            onPointerDown={(e) => {
+              e.preventDefault();
+              try {
+                e.currentTarget.setPointerCapture(e.pointerId);
+              } catch {}
+              const rect = e.currentTarget.getBoundingClientRect();
+              const ratio = (e.clientX - rect.left) / Math.max(1, rect.width);
+              const localIdx = Math.max(0, Math.min(rightPadCount - 1, Math.floor(ratio * rightPadCount)));
+              activePointersRef.current.set(e.pointerId, rightPadStart + localIdx);
+              syncHitboxPointers(e.timeStamp);
+            }}
+            onPointerMove={(e) => {
+              if (!activePointersRef.current.has(e.pointerId)) return;
+              const rect = e.currentTarget.getBoundingClientRect();
+              const ratio = (e.clientX - rect.left) / Math.max(1, rect.width);
+              const localIdx = Math.max(0, Math.min(rightPadCount - 1, Math.floor(ratio * rightPadCount)));
+              const nextLane = rightPadStart + localIdx;
+              if (nextLane !== activePointersRef.current.get(e.pointerId)) {
+                activePointersRef.current.set(e.pointerId, nextLane);
+                syncHitboxPointers(e.timeStamp);
+              }
+            }}
+            onPointerUp={(e) => {
+              if (!activePointersRef.current.has(e.pointerId)) return;
+              activePointersRef.current.delete(e.pointerId);
+              try {
+                if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                  e.currentTarget.releasePointerCapture(e.pointerId);
+                }
+              } catch {}
+              syncHitboxPointers(e.timeStamp);
+            }}
+            onPointerCancel={(e) => {
+              if (!activePointersRef.current.has(e.pointerId)) return;
+              activePointersRef.current.delete(e.pointerId);
+              syncHitboxPointers(e.timeStamp);
+            }}
+            onLostPointerCapture={(e) => {
+              if (!activePointersRef.current.has(e.pointerId)) return;
+              activePointersRef.current.delete(e.pointerId);
+              syncHitboxPointers(e.timeStamp);
+            }}
+            className={`absolute right-3 bottom-3 ${
+              hasCenterPad ? 'w-[39%]' : 'w-[42%]'
+            } max-w-[340px] h-[38%] max-h-[240px] min-h-[120px] flex gap-1.5 pointer-events-auto`}
+            style={{ touchAction: 'none' }}
+          >
+            {laneSpecs.slice(rightPadStart).map((spec) => renderFnfMobileButton(spec, false))}
+          </div>
+        </div>
+      )}
 
       {/* Authentic FNF Pause Screen */}
       {paused && (

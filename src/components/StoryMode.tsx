@@ -95,7 +95,9 @@ export const StoryMode: React.FC<StoryModeProps> = ({
           ctx.clearRect(0, 0, canvas.width, canvas.height);
           const pose = curBeat % 2 === 0 ? 'danceLeft' : 'danceRight';
           drawCharacter(ctx, dad, 175, 295, pose, bounce, 0, 0);
-          drawCharacter(ctx, gf, 425, 285, pose, bounce, 0, 0);
+          if (dad.id.toLowerCase() !== gf.id.toLowerCase()) {
+            drawCharacter(ctx, gf, 425, 285, pose, bounce, 0, 0);
+          }
           drawCharacter(ctx, bf, 675, 295, pose, bounce, 0, 0);
         }
       }

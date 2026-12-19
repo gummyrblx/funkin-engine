@@ -40,7 +40,7 @@ const NORMAL_NOTE_TYPE_ALIASES = new Set([
 ]);
 
 export const INSTAKILL_NOTE_KEYWORD_RE =
-  /instakill|insta[-_\s]*kill|one[-_\s]*shot|kill[-_\s]*note|death[-_\s]*note|halo[-_\s]*note|expurgation|fatal|lethal|hell[-_\s]*note|skull|reaper|void[-_\s]*note|insta[-_\s]*death|[0-9]k[-_\s]*death|death[-_\s]*[0-9]k|[0-9]k[-_\s]*kill|kill[-_\s]*[0-9]k/i;
+  /instakill|insta[-_\s]*kill|one[-_\s]*shot|one[-_\s]*hit|kill[-_\s]*note|death[-_\s]*note|deathnote|insta[-_\s]*death|insta[-_\s]*die|die[-_\s]*note|halo[-_\s]*note|expurgation|fatal|lethal|deadly|doom|hell[-_\s]*note|skull|reaper|void[-_\s]*note|game[-_\s]*over|gameover|(?:^|[^a-z])death(?:$|[^a-z])|(?:^|[^a-z])kill(?:$|[^a-z])|[0-9]k[-_\s]*death|death[-_\s]*[0-9]k|[0-9]k[-_\s]*kill|kill[-_\s]*[0-9]k/i;
 
 export const HURT_NOTE_KEYWORD_RE =
   /hurt|damage|dmg|mine|poison|toxic|acid|trap|bomb|hazard|danger|saw|bullet|fire|burn|flame|static|corruption|corrupt|thorn|spike|caution|bad[-_\s]*note|bleed|drain|glitch[-_\s]*note|phantom|cursed|[0-9]k[-_\s]*hurt|hurt[-_\s]*[0-9]k|[0-9]k[-_\s]*mine|mine[-_\s]*[0-9]k|[0-9]k[-_\s]*hazard|hazard[-_\s]*[0-9]k/i;
@@ -48,9 +48,9 @@ export const HURT_NOTE_KEYWORD_RE =
 export const WARNING_NOTE_KEYWORD_RE =
   /warning|warn|dodge|parry|alert|shoot|slash|shield|block|gun|sword|[0-9]k[-_\s]*warning|warning[-_\s]*[0-9]k|[0-9]k[-_\s]*dodge|dodge[-_\s]*[0-9]k/i;
 
-// Used ONLY to keep custom mechanic note sheets out of the normal Note Style Switcher
+// Used ONLY to keep custom mechanic note sheets & splashes out of the normal Note Style Switcher
 export const NON_DEFAULT_NOTE_SHEET_RE = new RegExp(
-  `${INSTAKILL_NOTE_KEYWORD_RE.source}|${HURT_NOTE_KEYWORD_RE.source}|${WARNING_NOTE_KEYWORD_RE.source}|punch|glove|boxing|blade|greed|rejected|revpunch|revsword|antarkh|wiik\\d*`,
+  `${INSTAKILL_NOTE_KEYWORD_RE.source}|${HURT_NOTE_KEYWORD_RE.source}|${WARNING_NOTE_KEYWORD_RE.source}|splash|holdcover|strum|punch|glove|boxing|blade|greed|rejected|revpunch|revsword|antarkh|wiik\\d*`,
   'i'
 );
 
@@ -63,9 +63,10 @@ export function classifyNoteKind(
   const raw = noteType.trim();
   const lower = raw.toLowerCase();
   if (NORMAL_NOTE_TYPE_ALIASES.has(lower)) return 'normal';
-  if (instakillNoteTypes?.has(lower)) return 'instakill';
+  const compact = lower.replace(/[\s_-]+/g, '');
+  if (instakillNoteTypes?.has(lower) || (compact && instakillNoteTypes?.has(compact))) return 'instakill';
   if (INSTAKILL_NOTE_KEYWORD_RE.test(lower)) return 'instakill';
-  if (hurtNoteTypes?.has(lower)) return 'hurt';
+  if (hurtNoteTypes?.has(lower) || (compact && hurtNoteTypes?.has(compact))) return 'hurt';
   if (HURT_NOTE_KEYWORD_RE.test(lower)) return 'hurt';
   if (WARNING_NOTE_KEYWORD_RE.test(lower)) return 'warning';
   return 'normal';
@@ -105,7 +106,10 @@ const KNOWN_EVENTS = new Set([
   'Screen Rotate',
   'Camera Rotate',
   'Punch',
+  'Dodge',
+  'Black Bars',
   'Change Character',
+  'Change Stage',
   'Change Scroll Speed',
   'Add Camera Zoom',
   'Camera Flash',
@@ -226,17 +230,50 @@ function normalizeEventName(rawName: string): { normalized: string; mapped: bool
     lower === 'punch!' ||
     lower === 'matt punch' ||
     lower === 'boxing punch' ||
-    lower === 'punch mechanic'
+    lower === 'punch mechanic' ||
+    lower === 'dodge' ||
+    lower === 'dodge!' ||
+    lower === 'space dodge' ||
+    lower === 'space to dodge' ||
+    lower === 'punch (space to dodge)' ||
+    lower === 'warning punch'
   ) {
     return { normalized: 'Punch', mapped: true };
+  }
+  if (
+    lower === 'black bars' ||
+    lower === 'blackbars' ||
+    lower === 'black_bars' ||
+    lower === 'cinema bars' ||
+    lower === 'cinemabars' ||
+    lower === 'cinematic bars' ||
+    lower === 'letterbox' ||
+    lower === 'widescreen' ||
+    lower === 'bars'
+  ) {
+    return { normalized: 'Black Bars', mapped: true };
   }
   if (
     lower === 'change character' ||
     lower === 'changecharacter' ||
     lower === 'swap character' ||
-    lower === 'character change'
+    lower === 'swap char' ||
+    lower === 'set character' ||
+    lower === 'character change' ||
+    lower === 'char change'
   ) {
     return { normalized: 'Change Character', mapped: true };
+  }
+  if (
+    lower === 'change stage' ||
+    lower === 'changestage' ||
+    lower === 'swap stage' ||
+    lower === 'set stage' ||
+    lower === 'stage change' ||
+    lower === 'bg change' ||
+    lower === 'change bg'
+  ) {
+    return { normalized: 'Change Stage', mapped: true };
   }
   return { normalized: rawName.trim(), mapped: KNOWN_EVENTS.has(rawName.trim()) };
 }
@@ -1023,6 +1060,15 @@ export function parseUniversalChart(
         });
       }
 
+      const rawPsychNoteTypes = Array.isArray(songObj.noteTypes)
+        ? (songObj.noteTypes as unknown[]).map((t) => String(t ?? '').trim())
+        : Array.isArray(rawJson.noteTypes)
+        ? (rawJson.noteTypes as unknown[]).map((t) => String(t ?? '').trim())
+        : [];
+      const isPsychV1Chart =
+        (typeof songObj.format === 'string' && songObj.format.startsWith('psych_v1')) ||
+        (typeof rawJson.format === 'string' && rawJson.format.startsWith('psych_v1'));
+
       const secNotes = (sec.sectionNotes as Array<unknown[]>) || [];
       secNotes.forEach((sn, nIdx) => {
         if (!Array.isArray(sn)) return;
@@ -1031,19 +1077,39 @@ export function parseUniversalChart(
         if (rawData < 0) return;
         const sustainLength = Number(sn[2] ?? 0);
         const rawNoteTypeVal = sn[3];
-        const noteType =
-          rawNoteTypeVal === true
-            ? 'Alt Animation'
-            : rawNoteTypeVal !== undefined &&
-              rawNoteTypeVal !== null &&
-              rawNoteTypeVal !== false &&
-              rawNoteTypeVal !== 0 &&
-              String(rawNoteTypeVal) !== ''
-            ? String(rawNoteTypeVal)
-            : undefined;
+        let noteType: string | undefined;
+        if (rawNoteTypeVal === true) {
+          noteType = 'Alt Animation';
+        } else if (typeof rawNoteTypeVal === 'number' && Number.isFinite(rawNoteTypeVal) && rawNoteTypeVal > 0) {
+          const mapped = rawPsychNoteTypes[rawNoteTypeVal - 1] || rawPsychNoteTypes[rawNoteTypeVal];
+          noteType = mapped && mapped !== '' ? mapped : String(rawNoteTypeVal);
+        } else if (rawNoteTypeVal && typeof rawNoteTypeVal === 'object') {
+          const obj = rawNoteTypeVal as Record<string, unknown>;
+          const candidate = obj.kind ?? obj.type ?? obj.noteType ?? obj.name;
+          if (candidate !== undefined && candidate !== null && String(candidate).trim() !== '') {
+            noteType = String(candidate).trim();
+          }
+        } else if (
+          rawNoteTypeVal !== undefined &&
+          rawNoteTypeVal !== null &&
+          rawNoteTypeVal !== false &&
+          rawNoteTypeVal !== 0 &&
+          String(rawNoteTypeVal).trim() !== ''
+        ) {
+          const strVal = String(rawNoteTypeVal).trim();
+          if (/^\d+$/.test(strVal) && rawPsychNoteTypes.length > 0) {
+            const idxNum = Number(strVal);
+            noteType =
+              idxNum > 0
+                ? rawPsychNoteTypes[idxNum - 1] || rawPsychNoteTypes[idxNum] || strVal
+                : undefined;
+          } else {
+            noteType = strVal;
+          }
+        }
 
         let isPlayer: boolean;
-        if (format === 'psych_v1' && typeof songObj.format === 'string' && songObj.format.startsWith('psych_v1')) {
+        if (isPsychV1Chart) {
           isPlayer = rawData < keyCount;
         } else {
           isPlayer = mustHit ? rawData < keyCount : rawData >= keyCount;

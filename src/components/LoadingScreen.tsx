@@ -122,7 +122,9 @@ export const LoadingScreen: React.FC<LoadingScreenProps> = ({
           ctx.translate(-640, -360);
 
           drawStageLayers(ctx, stage, 0, 0, bounce, now / 1000, false);
-          drawCharacter(ctx, gfChar, stage.gfPos.x, stage.gfPos.y, 'idle', bounce, 0, 0, frac, false);
+          if (!stage.hideGirlfriend && dadChar.id.toLowerCase() !== gfChar.id.toLowerCase()) {
+            drawCharacter(ctx, gfChar, stage.gfPos.x, stage.gfPos.y, 'idle', bounce, 0, 0, frac, false);
+          }
           drawCharacter(ctx, dadChar, stage.dadPos.x, stage.dadPos.y, 'idle', bounce, 0, 0, frac, false);
           drawCharacter(ctx, bfChar, stage.bfPos.x, stage.bfPos.y, 'idle', bounce, 0, 0, frac, true);
           ctx.restore();

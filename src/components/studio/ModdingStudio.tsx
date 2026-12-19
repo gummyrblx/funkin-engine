@@ -158,9 +158,9 @@ export const ModdingStudio: React.FC<ModdingStudioProps> = ({
   const activeStage = stages.find((s) => s.id === activeSong.stageId) || stages[0];
 
   return (
-    <div className="w-full h-screen flex flex-col bg-[#0A0B12] text-white overflow-hidden">
+    <div className="w-full h-screen flex flex-col bg-[radial-gradient(ellipse_at_top,_rgba(30,27,75,0.45),_#07080f_60%)] text-white overflow-hidden">
       {/* Studio Top Bar */}
-      <header className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 bg-slate-950 border-b border-white/10">
+      <header className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 bg-[#090b14]/90 backdrop-blur-xl border-b border-white/[0.08] shadow-[0_8px_32px_rgba(0,0,0,0.45)] z-20">
         <div className="flex items-center gap-3">
           <button
             type="button"
@@ -168,22 +168,25 @@ export const ModdingStudio: React.FC<ModdingStudioProps> = ({
               audioEngine.playUICancel();
               onBack();
             }}
-            className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-xs font-semibold whitespace-nowrap"
+            className="px-3 py-1.5 rounded-lg bg-white/[0.07] hover:bg-white/[0.14] border border-white/10 text-xs font-semibold text-slate-200 transition-colors whitespace-nowrap"
           >
-            Exit Studio
+            ← Exit
           </button>
-          <span className="font-display text-base font-extrabold tracking-tight text-amber-300 whitespace-nowrap">
-            COMPLETE GAME STUDIO
-          </span>
+          <div className="flex items-center gap-2">
+            <span className="w-2 h-2 rounded-full bg-gradient-to-tr from-pink-500 to-cyan-400 shadow-[0_0_10px_rgba(236,72,153,0.75)]" />
+            <span className="font-display text-sm sm:text-base font-black tracking-tight bg-gradient-to-r from-white via-cyan-100 to-pink-200 bg-clip-text text-transparent whitespace-nowrap">
+              FNF STUDIO
+            </span>
+          </div>
           {saveStatus && (
-            <span className="text-[11px] font-semibold text-emerald-300/90 whitespace-nowrap">
+            <span className="px-2 py-0.5 rounded-md bg-emerald-500/15 border border-emerald-400/25 text-[10px] font-bold tracking-wide text-emerald-300 whitespace-nowrap">
               {saveStatus}
             </span>
           )}
         </div>
 
-        {/* Center 8-Editor Tabs */}
-        <nav className="flex items-center gap-1 bg-white/5 p-1 rounded-xl border border-white/10 overflow-x-auto max-w-full">
+        {/* Center Editor Tabs */}
+        <nav className="flex items-center gap-1 bg-black/35 p-1 rounded-xl border border-white/[0.09] overflow-x-auto max-w-full shadow-inner">
           {STUDIO_TABS.map((t) => (
             <button
               key={t.id}
@@ -192,8 +195,10 @@ export const ModdingStudio: React.FC<ModdingStudioProps> = ({
                 audioEngine.playUIScroll();
                 setTab(t.id);
               }}
-              className={`px-3 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap transition-colors ${
-                tab === t.id ? 'bg-pink-500 text-white' : 'text-slate-300 hover:text-white'
+              className={`px-3 py-1.5 rounded-lg text-[11px] font-extrabold tracking-wide whitespace-nowrap transition-all ${
+                tab === t.id
+                  ? 'bg-gradient-to-r from-pink-500 to-fuchsia-500 text-white shadow-[0_2px_12px_rgba(236,72,153,0.45)]'
+                  : 'text-slate-400 hover:text-white hover:bg-white/[0.06]'
               }`}
             >
               {t.label}
@@ -206,7 +211,7 @@ export const ModdingStudio: React.FC<ModdingStudioProps> = ({
           <select
             value={activeSong.id}
             onChange={(e) => onSelectSong(e.target.value)}
-            className="bg-slate-900 border border-white/15 rounded-lg px-2.5 py-1.5 text-xs font-bold text-white max-w-40"
+            className="bg-[#0d1020] border border-white/15 hover:border-white/25 rounded-lg px-2.5 py-1.5 text-xs font-bold text-white max-w-40 transition-colors"
           >
             {songs.map((s) => (
               <option key={s.id} value={s.id}>
@@ -218,7 +223,7 @@ export const ModdingStudio: React.FC<ModdingStudioProps> = ({
             <select
               value={effectiveDiff}
               onChange={(e) => onSelectDifficulty?.(e.target.value as Difficulty)}
-              className="bg-slate-900 border border-white/15 rounded-lg px-2 py-1.5 text-xs font-bold uppercase text-cyan-300"
+              className="bg-[#0d1020] border border-cyan-400/30 rounded-lg px-2 py-1.5 text-[11px] font-extrabold uppercase text-cyan-300"
               title="Active Chart Difficulty"
             >
               {safeAvailableDiffs.map((d) => (
@@ -231,7 +236,7 @@ export const ModdingStudio: React.FC<ModdingStudioProps> = ({
           <button
             type="button"
             onClick={onCreateNewSong}
-            className="px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-xs font-bold whitespace-nowrap"
+            className="px-2.5 py-1.5 rounded-lg bg-white/[0.08] hover:bg-white/[0.15] border border-white/10 text-xs font-bold whitespace-nowrap transition-colors"
           >
             + New
           </button>
@@ -241,9 +246,9 @@ export const ModdingStudio: React.FC<ModdingStudioProps> = ({
               audioEngine.playUIConfirm();
               onPlaytestFromCursor(activeSong, effectiveDiff, cursorMs);
             }}
-            className="px-3.5 py-1.5 rounded-lg bg-cyan-400 hover:bg-cyan-300 text-slate-950 font-display font-extrabold text-xs whitespace-nowrap"
+            className="px-4 py-1.5 rounded-lg bg-gradient-to-r from-cyan-400 to-sky-400 hover:from-cyan-300 hover:to-sky-300 text-slate-950 font-display font-black text-xs shadow-[0_2px_14px_rgba(56,189,248,0.4)] transition-all whitespace-nowrap"
           >
-            Playtest
+            ▶ Playtest
           </button>
         </div>
       </header>
@@ -318,7 +323,11 @@ export const ModdingStudio: React.FC<ModdingStudioProps> = ({
           <CharacterShaderEditor
             song={activeSong}
             characters={characters}
+            stages={stages}
+            prefs={prefs}
+            onUpdatePrefs={onUpdatePrefs}
             onUpdateSongMeta={onUpdateSongMeta}
+            onPlaytestFromCursor={(ms) => onPlaytestFromCursor(activeSong, effectiveDiff, ms)}
           />
         )}
 

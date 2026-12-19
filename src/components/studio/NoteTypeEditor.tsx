@@ -3,6 +3,7 @@ import {
   CharacterConfig,
   CustomNoteTypeConfig,
   ModAsset,
+  NoteAnimStep,
   NoteCharTarget,
   NoteHitAction,
   NoteMissAction,
@@ -1141,6 +1142,7 @@ export const NoteTypeEditor: React.FC<NoteTypeEditorProps> = ({
                 <optgroup label="Stage Slots">
                   <option value="bf">Boyfriend (Player Slot)</option>
                   <option value="dad">Opponent (Dad Slot)</option>
+                  <option value="dad2">Opponent 2 (Dual Slot)</option>
                   <option value="gf">Girlfriend (GF Slot)</option>
                   <option value="none">No Character</option>
                 </optgroup>
@@ -1253,6 +1255,155 @@ export const NoteTypeEditor: React.FC<NoteTypeEditorProps> = ({
               Opponent notes trigger Hit Anim too
             </label>
           </div>
+
+          {/* Multi-Animation & Cameo Sequence on HIT */}
+          <div className="pt-2 border-t border-white/10 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[10px] font-bold uppercase tracking-wider text-cyan-300">
+                Extra Animations on Hit ({(draft.hitExtraAnims || []).length})
+              </span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const fallbackCameo =
+                      characters.find((c) => c.id !== 'bf' && c.id !== 'gf')?.id || characters[0]?.id || '';
+                    const step: NoteAnimStep = {
+                      id: `anim_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+                      target: 'dad',
+                      characterId: fallbackCameo,
+                      anim: 'punch',
+                      delayMs: 80,
+                      cameoHoldMs: 900,
+                    };
+                    patch({ hitExtraAnims: [...(draft.hitExtraAnims || []), step] });
+                  }}
+                  className="px-2 py-0.5 rounded bg-rose-500/20 hover:bg-rose-500/35 border border-rose-400/30 text-[10px] font-bold text-rose-200 whitespace-nowrap"
+                >
+                  + Punch Cameo
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const step: NoteAnimStep = {
+                      id: `anim_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+                      target: 'dad',
+                      characterId: '',
+                      anim: 'attack',
+                      delayMs: 0,
+                      cameoHoldMs: 900,
+                    };
+                    patch({ hitExtraAnims: [...(draft.hitExtraAnims || []), step] });
+                  }}
+                  className="px-2 py-0.5 rounded bg-cyan-500/20 hover:bg-cyan-500/35 border border-cyan-400/30 text-[10px] font-bold text-cyan-200 whitespace-nowrap"
+                >
+                  + Step
+                </button>
+              </div>
+            </div>
+            {(draft.hitExtraAnims || []).map((st, idx) => (
+              <div key={st.id} className="p-2 rounded-lg bg-slate-900/80 border border-white/10 space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10px] font-bold text-slate-400">Step {idx + 1}</span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      patch({ hitExtraAnims: (draft.hitExtraAnims || []).filter((x) => x.id !== st.id) })
+                    }
+                    className="text-[10px] font-bold text-rose-300 hover:text-rose-200"
+                  >
+                    Remove
+                  </button>
+                </div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <select
+                    value={st.target}
+                    onChange={(e) =>
+                      patch({
+                        hitExtraAnims: (draft.hitExtraAnims || []).map((x) =>
+                          x.id === st.id ? { ...x, target: e.target.value as NoteCharTarget } : x
+                        ),
+                      })
+                    }
+                    className="bg-slate-950 border border-white/15 rounded px-1.5 py-1 text-[11px] text-white"
+                  >
+                    <option value="dad">Slot: Dad / Opp</option>
+                    <option value="dad2">Slot: Opp 2 (Dual)</option>
+                    <option value="bf">Slot: BF / Player</option>
+                    <option value="gf">Slot: GF</option>
+                  </select>
+                  <select
+                    value={st.characterId || ''}
+                    onChange={(e) =>
+                      patch({
+                        hitExtraAnims: (draft.hitExtraAnims || []).map((x) =>
+                          x.id === st.id ? { ...x, characterId: e.target.value || undefined } : x
+                        ),
+                      })
+                    }
+                    className="bg-slate-950 border border-white/15 rounded px-1.5 py-1 text-[11px] text-white"
+                    title="Optional cameo character that jumps in to play this animation"
+                  >
+                    <option value="">Keep current char</option>
+                    {characters.map((c) => (
+                      <option key={`hc_${c.id}`} value={c.id}>
+                        Cameo: {c.name}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    type="text"
+                    value={st.anim}
+                    placeholder="Anim (e.g. punch)"
+                    onChange={(e) =>
+                      patch({
+                        hitExtraAnims: (draft.hitExtraAnims || []).map((x) =>
+                          x.id === st.id ? { ...x, anim: e.target.value } : x
+                        ),
+                      })
+                    }
+                    className="bg-slate-950 border border-white/15 rounded px-1.5 py-1 text-[11px] text-white"
+                  />
+                  <div className="grid grid-cols-2 gap-1">
+                    <input
+                      type="number"
+                      min={0}
+                      max={3000}
+                      step={20}
+                      value={st.delayMs ?? 0}
+                      title="Delay (ms)"
+                      placeholder="Delay"
+                      onChange={(e) =>
+                        patch({
+                          hitExtraAnims: (draft.hitExtraAnims || []).map((x) =>
+                            x.id === st.id ? { ...x, delayMs: Number(e.target.value) } : x
+                          ),
+                        })
+                      }
+                      className="bg-slate-950 border border-white/15 rounded px-1 py-1 text-[11px] text-white font-mono-tabular"
+                    />
+                    <input
+                      type="number"
+                      min={300}
+                      max={6000}
+                      step={100}
+                      value={st.cameoHoldMs ?? 900}
+                      title="Cameo Hold (ms)"
+                      placeholder="Hold"
+                      onChange={(e) =>
+                        patch({
+                          hitExtraAnims: (draft.hitExtraAnims || []).map((x) =>
+                            x.id === st.id ? { ...x, cameoHoldMs: Number(e.target.value) } : x
+                          ),
+                        })
+                      }
+                      className="bg-slate-950 border border-white/15 rounded px-1 py-1 text-[11px] text-white font-mono-tabular"
+                    />
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
         </section>
 
         {/* Miss Behavior */}
@@ -1314,6 +1465,7 @@ export const NoteTypeEditor: React.FC<NoteTypeEditorProps> = ({
                 <optgroup label="Stage Slots">
                   <option value="bf">Boyfriend (Player Slot)</option>
                   <option value="dad">Opponent (Dad Slot)</option>
+                  <option value="dad2">Opponent 2 (Dual Slot)</option>
                   <option value="gf">Girlfriend (GF Slot)</option>
                   <option value="none">No Character</option>
                 </optgroup>
@@ -1389,6 +1541,133 @@ export const NoteTypeEditor: React.FC<NoteTypeEditorProps> = ({
               />
               Break Combo on Miss
             </label>
+          </div>
+
+          {/* Multi-Animation & Cameo Sequence on MISS */}
+          <div className="pt-2 border-t border-white/10 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[10px] font-bold uppercase tracking-wider text-rose-300">
+                Extra Animations on Miss ({(draft.missExtraAnims || []).length})
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  const fallbackCameo =
+                    characters.find((c) => c.id !== 'bf' && c.id !== 'gf')?.id || characters[0]?.id || '';
+                  const step: NoteAnimStep = {
+                    id: `manim_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+                    target: 'dad',
+                    characterId: fallbackCameo,
+                    anim: 'punch',
+                    delayMs: 0,
+                    cameoHoldMs: 900,
+                  };
+                  patch({ missExtraAnims: [...(draft.missExtraAnims || []), step] });
+                }}
+                className="px-2 py-0.5 rounded bg-rose-500/20 hover:bg-rose-500/35 border border-rose-400/30 text-[10px] font-bold text-rose-200 whitespace-nowrap"
+              >
+                + Miss Cameo
+              </button>
+            </div>
+            {(draft.missExtraAnims || []).map((st, idx) => (
+              <div key={st.id} className="p-2 rounded-lg bg-slate-900/80 border border-white/10 space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10px] font-bold text-slate-400">Miss Step {idx + 1}</span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      patch({ missExtraAnims: (draft.missExtraAnims || []).filter((x) => x.id !== st.id) })
+                    }
+                    className="text-[10px] font-bold text-rose-300 hover:text-rose-200"
+                  >
+                    Remove
+                  </button>
+                </div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <select
+                    value={st.target}
+                    onChange={(e) =>
+                      patch({
+                        missExtraAnims: (draft.missExtraAnims || []).map((x) =>
+                          x.id === st.id ? { ...x, target: e.target.value as NoteCharTarget } : x
+                        ),
+                      })
+                    }
+                    className="bg-slate-950 border border-white/15 rounded px-1.5 py-1 text-[11px] text-white"
+                  >
+                    <option value="dad">Slot: Dad / Opp</option>
+                    <option value="dad2">Slot: Opp 2 (Dual)</option>
+                    <option value="bf">Slot: BF / Player</option>
+                    <option value="gf">Slot: GF</option>
+                  </select>
+                  <select
+                    value={st.characterId || ''}
+                    onChange={(e) =>
+                      patch({
+                        missExtraAnims: (draft.missExtraAnims || []).map((x) =>
+                          x.id === st.id ? { ...x, characterId: e.target.value || undefined } : x
+                        ),
+                      })
+                    }
+                    className="bg-slate-950 border border-white/15 rounded px-1.5 py-1 text-[11px] text-white"
+                  >
+                    <option value="">Keep current char</option>
+                    {characters.map((c) => (
+                      <option key={`mc_${c.id}`} value={c.id}>
+                        Cameo: {c.name}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    type="text"
+                    value={st.anim}
+                    placeholder="Anim (e.g. punch)"
+                    onChange={(e) =>
+                      patch({
+                        missExtraAnims: (draft.missExtraAnims || []).map((x) =>
+                          x.id === st.id ? { ...x, anim: e.target.value } : x
+                        ),
+                      })
+                    }
+                    className="bg-slate-950 border border-white/15 rounded px-1.5 py-1 text-[11px] text-white"
+                  />
+                  <div className="grid grid-cols-2 gap-1">
+                    <input
+                      type="number"
+                      min={0}
+                      max={3000}
+                      step={20}
+                      value={st.delayMs ?? 0}
+                      title="Delay (ms)"
+                      onChange={(e) =>
+                        patch({
+                          missExtraAnims: (draft.missExtraAnims || []).map((x) =>
+                            x.id === st.id ? { ...x, delayMs: Number(e.target.value) } : x
+                          ),
+                        })
+                      }
+                      className="bg-slate-950 border border-white/15 rounded px-1 py-1 text-[11px] text-white font-mono-tabular"
+                    />
+                    <input
+                      type="number"
+                      min={300}
+                      max={6000}
+                      step={100}
+                      value={st.cameoHoldMs ?? 900}
+                      title="Cameo Hold (ms)"
+                      onChange={(e) =>
+                        patch({
+                          missExtraAnims: (draft.missExtraAnims || []).map((x) =>
+                            x.id === st.id ? { ...x, cameoHoldMs: Number(e.target.value) } : x
+                          ),
+                        })
+                      }
+                      className="bg-slate-950 border border-white/15 rounded px-1 py-1 text-[11px] text-white font-mono-tabular"
+                    />
+                  </div>
+                </div>
+              </div>
+            ))}
           </div>
         </section>
       </aside>

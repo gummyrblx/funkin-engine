@@ -39,6 +39,7 @@ class FunkinAudioEngine {
   private stemStartTime: number = 0;
   private stemOffsetSec: number = 0;
   private stemsPlaying: boolean = false;
+  private hasSeparateOppStems: boolean = false;
   private previewSource: AudioBufferSourceNode | null = null;
   private previewGain: GainNode | null = null;
 
@@ -75,6 +76,10 @@ class FunkinAudioEngine {
       this.ctx.resume().catch(() => {});
     }
     return this.ctx;
+  }
+
+  public isContextSuspended(): boolean {
+    return !this.ctx || this.ctx.state === 'suspended';
   }
 
   public setVolume(vol: number): void {
@@ -728,39 +733,44 @@ class FunkinAudioEngine {
     const ctx = this.ensureContext();
     if (!this.compressor) return;
 
+    const now = ctx.currentTime;
     const offsetSec = Math.max(0, offsetMs / 1000);
     this.stemOffsetSec = offsetSec;
-    this.stemStartTime = ctx.currentTime;
+    this.stemStartTime = now;
     this.stemsPlaying = true;
+    this.hasSeparateOppStems = Boolean(voicesOpponentBuffer);
 
-    if (instBuffer && offsetSec < instBuffer.duration) {
+    if (instBuffer && offsetSec < instBuffer.duration - 0.01) {
       this.instSource = ctx.createBufferSource();
       this.instSource.buffer = instBuffer;
       this.instSource.playbackRate.value = playbackRate;
       this.instGain = ctx.createGain();
-      this.instGain.gain.value = 0.85;
+      this.instGain.gain.setValueAtTime(0.001, now);
+      this.instGain.gain.linearRampToValueAtTime(0.85, now + 0.015);
       this.instSource.connect(this.instGain);
       this.instGain.connect(this.compressor);
       this.instSource.start(0, offsetSec);
     }
 
-    if (voicesBuffer && offsetSec < voicesBuffer.duration) {
+    if (voicesBuffer && offsetSec < voicesBuffer.duration - 0.01) {
       this.voicesSource = ctx.createBufferSource();
       this.voicesSource.buffer = voicesBuffer;
       this.voicesSource.playbackRate.value = playbackRate;
       this.voicesGain = ctx.createGain();
-      this.voicesGain.gain.value = 0.9;
+      this.voicesGain.gain.setValueAtTime(0.001, now);
+      this.voicesGain.gain.linearRampToValueAtTime(0.9, now + 0.015);
       this.voicesSource.connect(this.voicesGain);
       this.voicesGain.connect(this.compressor);
       this.voicesSource.start(0, offsetSec);
     }
 
-    if (voicesOpponentBuffer && offsetSec < voicesOpponentBuffer.duration) {
+    if (voicesOpponentBuffer && offsetSec < voicesOpponentBuffer.duration - 0.01) {
       this.voicesOppSource = ctx.createBufferSource();
       this.voicesOppSource.buffer = voicesOpponentBuffer;
       this.voicesOppSource.playbackRate.value = playbackRate;
       this.voicesOppGain = ctx.createGain();
-      this.voicesOppGain.gain.value = 0.9;
+      this.voicesOppGain.gain.setValueAtTime(0.001, now);
+      this.voicesOppGain.gain.linearRampToValueAtTime(0.9, now + 0.015);
       this.voicesOppSource.connect(this.voicesOppGain);
       this.voicesOppGain.connect(this.compressor);
       this.voicesOppSource.start(0, offsetSec);
@@ -769,7 +779,8 @@ class FunkinAudioEngine {
 
   public setVoicesMuted(muted: boolean): void {
     if (this.voicesGain && this.ctx) {
-      this.voicesGain.gain.setTargetAtTime(muted ? 0.12 : 0.9, this.ctx.currentTime, 0.02);
+      const targetGain = muted ? (this.hasSeparateOppStems ? 0.0 : 0.14) : 0.9;
+      this.voicesGain.gain.setTargetAtTime(targetGain, this.ctx.currentTime, 0.02);
     }
   }
 
@@ -793,9 +804,17 @@ class FunkinAudioEngine {
       this.voicesOppSource?.stop();
       this.voicesOppSource?.disconnect();
     } catch {}
+    try {
+      this.instGain?.disconnect();
+      this.voicesGain?.disconnect();
+      this.voicesOppGain?.disconnect();
+    } catch {}
     this.instSource = null;
     this.voicesSource = null;
     this.voicesOppSource = null;
+    this.instGain = null;
+    this.voicesGain = null;
+    this.voicesOppGain = null;
   }
 
   public startPreview(

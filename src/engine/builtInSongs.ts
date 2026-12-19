@@ -384,6 +384,35 @@ function makeAllDifficulties(
 
 export const BUILTIN_SONGS: SongEntry[] = [
   {
+    id: 'tutorial',
+    title: 'Tutorial',
+    week: 'Tutorial: Warm Up',
+    bpm: 100,
+    iconColor: '#A5004D',
+    dadChar: 'gf',
+    bfChar: 'bf',
+    gfChar: 'gf',
+    stageId: 'stage',
+    synthPreset: 'bopeebo',
+    charts: makeAllDifficulties(
+      'Tutorial',
+      100,
+      1.6,
+      8,
+      'bf',
+      'gf',
+      'stage',
+      'native',
+      [
+        [0, -1, -1, -1, 3, -1, -1, -1, 0, -1, -1, -1, 3, -1, -1, -1],
+        [1, -1, -1, -1, 2, -1, -1, -1, 1, -1, -1, -1, 2, -1, -1, -1],
+        [0, -1, 1, -1, 2, -1, 3, -1, 0, -1, 2, -1, 3, -1, -1, -1],
+        [0, -1, 2, -1, 1, -1, 3, -1, 0, -1, 1, 2, 3, -1, -1, -1],
+      ],
+      false
+    ),
+  },
+  {
     id: 'bopeebo',
     title: 'Bopeebo',
     week: 'Week 1: Daddy Dearest',

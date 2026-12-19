@@ -1,13 +1,16 @@
-import React, { useMemo, useRef } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CharacterConfig,
+  CustomHealthBarConfig,
   Difficulty,
   EngineFormat,
+  HealthBarRenderMode,
   SongEntry,
   StageConfig,
 } from '../../engine/types';
 import { audioEngine } from '../../engine/audio';
 import { clampKeyCount } from '../../engine/noteTypes';
+import { drawCustomHealthBar, preloadImage } from '../../engine/renderer';
 
 import { SongWeekEditorSettings } from '../../engine/studioSettings';
 import { EditorSettingsModal } from './EditorSettingsModal';
@@ -57,7 +60,39 @@ export const SongWeekEditor: React.FC<SongWeekEditorProps> = ({
   const instInputRef = useRef<HTMLInputElement | null>(null);
   const voicesInputRef = useRef<HTMLInputElement | null>(null);
   const voicesOppInputRef = useRef<HTMLInputElement | null>(null);
+  const hbInputRef = useRef<HTMLInputElement | null>(null);
+  const hbCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const bpmTapsRef = useRef<number[]>([]);
+  const [hbTick, setHbTick] = useState(0);
+
+  useEffect(() => {
+    if (activeSong.healthBar?.imageUrl) {
+      void preloadImage(activeSong.healthBar.imageUrl).then(() => setHbTick((t) => t + 1));
+    }
+    if (activeSong.healthBar?.overlayUrl) {
+      void preloadImage(activeSong.healthBar.overlayUrl).then(() => setHbTick((t) => t + 1));
+    }
+  }, [activeSong.healthBar?.imageUrl, activeSong.healthBar?.overlayUrl]);
+
+  useEffect(() => {
+    const canvas = hbCanvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    const dadCfg = characters.find((c) => c.id === activeSong.dadChar);
+    const bfCfg = characters.find((c) => c.id === activeSong.bfChar);
+    drawCustomHealthBar(ctx, {
+      centerX: canvas.width / 2,
+      barY: 16,
+      bfPercent: 0.56,
+      dadColor: dadCfg?.healthIconColor || activeSong.iconColor || '#AF66CE',
+      bfColor: bfCfg?.healthIconColor || '#31B0D1',
+      customBar: activeSong.healthBar,
+      fallbackWidth: 320,
+      fallbackHeight: 14,
+    });
+  }, [activeSong.bfChar, activeSong.dadChar, activeSong.healthBar, activeSong.iconColor, characters, hbTick]);
 
   const handleTapBpm = () => {
     const now = performance.now();
@@ -79,6 +114,8 @@ export const SongWeekEditor: React.FC<SongWeekEditorProps> = ({
       if ((s.week || 'Unassigned') === (activeSong.week || 'Unassigned') && s.id !== activeSong.id) {
         onUpdateSongMeta(s.id, {
           dadChar: activeSong.dadChar,
+          dad2Char: activeSong.dad2Char || '',
+          dad2SyncMode: activeSong.dad2SyncMode || 'alternate',
           bfChar: activeSong.bfChar,
           gfChar: activeSong.gfChar,
           stageId: activeSong.stageId,
@@ -574,6 +611,60 @@ export const SongWeekEditor: React.FC<SongWeekEditorProps> = ({
               </select>
             </label>
           </div>
+
+          <div className="pt-3 border-t border-white/10 flex flex-wrap items-end justify-between gap-3 text-xs">
+            <label className="space-y-1 flex-1 min-w-[200px]">
+              <span className="text-amber-300 font-bold block">
+                2nd Opponent (2v1 Dual Mode · e.g. Matt &amp; Shaggy)
+              </span>
+              <select
+                value={activeSong.dad2Char || ''}
+                onChange={(e) =>
+                  patchSong({
+                    dad2Char: e.target.value || undefined,
+                    dad2SyncMode: activeSong.dad2SyncMode || 'alternate',
+                  })
+                }
+                className="w-full bg-slate-900 border border-amber-400/35 rounded-lg px-2.5 py-2 text-white"
+              >
+                <option value="">None (Standard 1 Opponent vs 1 Player)</option>
+                {characters.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name} ({c.id})
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            {activeSong.dad2Char && (
+              <div className="space-y-1">
+                <span className="text-slate-400 font-bold block">Opponent Sync Mode</span>
+                <div className="flex items-center gap-1.5">
+                  {([
+                    { id: 'alternate', label: 'Alternate Turns' },
+                    { id: 'both', label: 'Both Sing' },
+                    { id: 'tagged', label: 'Chart Tagged' },
+                  ] as const).map((m) => {
+                    const active = (activeSong.dad2SyncMode || 'alternate') === m.id;
+                    return (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() => patchSong({ dad2SyncMode: m.id })}
+                        className={`px-3 py-2 rounded-lg font-bold border transition-colors whitespace-nowrap ${
+                          active
+                            ? 'bg-amber-400 text-slate-950 border-amber-300'
+                            : 'bg-white/5 text-slate-300 border-white/10 hover:bg-white/10'
+                        }`}
+                      >
+                        {m.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
         </div>
 
         {/* Engine & Synth Settings */}
@@ -609,6 +700,123 @@ export const SongWeekEditor: React.FC<SongWeekEditorProps> = ({
               ))}
             </select>
           </label>
+        </div>
+
+        {/* Per-Song Custom Health Bar Override */}
+        <div className="p-5 rounded-2xl bg-white/[0.03] border border-white/10 space-y-3 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="font-display text-sm font-extrabold uppercase tracking-wider text-slate-300">
+                Song Health Bar Graphic
+              </h3>
+              <p className="text-[11px] text-slate-400">
+                {activeSong.healthBar
+                  ? `Active: ${activeSong.healthBar.name}`
+                  : 'Using engine default or global Theme & HUD health bar'}
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => hbInputRef.current?.click()}
+                className="px-3 py-1.5 rounded-lg bg-pink-500/20 hover:bg-pink-500/30 border border-pink-400/35 text-pink-200 font-bold whitespace-nowrap"
+              >
+                Import Health Bar
+              </button>
+              {activeSong.healthBar && (
+                <button
+                  type="button"
+                  onClick={() => patchSong({ healthBar: null })}
+                  className="px-2.5 py-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 text-rose-200 font-bold whitespace-nowrap"
+                >
+                  Clear
+                </button>
+              )}
+            </div>
+          </div>
+
+          <canvas
+            ref={hbCanvasRef}
+            width={420}
+            height={48}
+            className="w-full max-w-md h-12 rounded-xl bg-slate-950/90 border border-white/10"
+          />
+
+          {activeSong.healthBar && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(['auto', 'overlay', 'tinted', 'underlay'] as HealthBarRenderMode[]).map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  onClick={() =>
+                    patchSong({
+                      healthBar: { ...activeSong.healthBar!, mode: m },
+                    })
+                  }
+                  className={`px-2.5 py-1 rounded border text-[10px] font-bold uppercase ${
+                    (activeSong.healthBar?.mode || 'auto') === m
+                      ? 'bg-cyan-500/25 border-cyan-400/60 text-cyan-200'
+                      : 'bg-white/5 border-white/10 text-slate-400'
+                  }`}
+                >
+                  {m}
+                </button>
+              ))}
+              <button
+                type="button"
+                onClick={() =>
+                  patchSong({
+                    healthBar: {
+                      ...activeSong.healthBar!,
+                      pixelArt: !activeSong.healthBar?.pixelArt,
+                    },
+                  })
+                }
+                className={`px-2.5 py-1 rounded border text-[10px] font-bold uppercase ${
+                  activeSong.healthBar.pixelArt
+                    ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-200'
+                    : 'bg-white/5 border-white/10 text-slate-400'
+                }`}
+              >
+                Pixel: {activeSong.healthBar.pixelArt ? 'ON' : 'OFF'}
+              </button>
+            </div>
+          )}
+
+          <input
+            ref={hbInputRef}
+            type="file"
+            multiple
+            accept=".png,.jpg,.jpeg,.webp"
+            className="hidden"
+            onChange={(e) => {
+              const files = Array.from(e.target.files || []).filter((f) =>
+                /\.(png|jpg|jpeg|webp)$/i.test(f.name)
+              );
+              if (files.length > 0) {
+                const sorted = [...files].sort((a, b) => {
+                  const aOv = /overlay|frame/i.test(a.name) ? 1 : 0;
+                  const bOv = /overlay|frame/i.test(b.name) ? 1 : 0;
+                  return aOv - bOv;
+                });
+                const mainUrl = URL.createObjectURL(sorted[0]);
+                const overlayUrl = sorted[1] ? URL.createObjectURL(sorted[1]) : undefined;
+                const nextBar: CustomHealthBarConfig = {
+                  id: `song_hb_${activeSong.id}_${Date.now()}`,
+                  name: sorted[0].name.replace(/\.[^.]+$/, ''),
+                  imageUrl: mainUrl,
+                  overlayUrl,
+                  mode: activeSong.healthBar?.mode || 'auto',
+                  pixelArt: /pixel/i.test(sorted[0].name) ? true : activeSong.healthBar?.pixelArt,
+                };
+                patchSong({ healthBar: nextBar });
+                void preloadImage(mainUrl).then(() => setHbTick((t) => t + 1));
+                if (overlayUrl) void preloadImage(overlayUrl).then(() => setHbTick((t) => t + 1));
+                audioEngine.playUIConfirm();
+              }
+              e.target.value = '';
+            }}
+          />
         </div>
       </main>
 

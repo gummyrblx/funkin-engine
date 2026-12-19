@@ -2,7 +2,9 @@ import {
   CharacterConfig,
   CharacterPose,
   CharacterShaderConfig,
+  CustomHealthBarConfig,
   CustomNoteSheet,
+  CustomNoteSplashSheet,
   CustomNoteTypeConfig,
   NoteSkin,
   PoseOffset,
@@ -80,6 +82,9 @@ export async function preloadSongVisuals(
   if (song.noteSheet?.imageUrl) urls.add(song.noteSheet.imageUrl);
   if (song.hurtNoteSheet?.imageUrl) urls.add(song.hurtNoteSheet.imageUrl);
   if (song.instakillNoteSheet?.imageUrl) urls.add(song.instakillNoteSheet.imageUrl);
+  if (song.noteSplashSheet?.imageUrl) urls.add(song.noteSplashSheet.imageUrl);
+  if (song.healthBar?.imageUrl) urls.add(song.healthBar.imageUrl);
+  if (song.healthBar?.overlayUrl) urls.add(song.healthBar.overlayUrl);
   await Promise.all(Array.from(urls).map((u) => preloadImage(u)));
 }
 
@@ -389,6 +394,13 @@ function resolveCharacterPoseData(
   const sparrowAnims = char.sparrowAnims;
   const idleAnim = char.animations.idle || { offsetX: 0, offsetY: 0, fps: 24, loop: true };
   const tryOrder: string[] = [pose];
+  const suffixMatch = pose.match(/^(.*)-(loop|hold)$/i);
+  if (suffixMatch?.[1]) {
+    tryOrder.push(suffixMatch[1]);
+    if (suffixMatch[1].endsWith('-alt')) {
+      tryOrder.push(suffixMatch[1].slice(0, -4));
+    }
+  }
   if (pose.endsWith('-alt')) {
     tryOrder.push(pose.slice(0, -4));
   }
@@ -419,24 +431,298 @@ function resolveCharacterPoseData(
   return { frames, anim: anim || idleAnim, isIdleLike };
 }
 
-export function applyCharacterShader(ctx: CanvasRenderingContext2D, cfg?: CharacterShaderConfig): void {
-  if (!cfg || cfg.filter === 'none') return;
-  const int = cfg.intensity ?? 1;
-  if (cfg.filter === 'grayscale') {
-    ctx.filter = `grayscale(${int * 100}%)`;
-  } else if (cfg.filter === 'sepia') {
-    ctx.filter = `sepia(${int * 100}%)`;
-  } else if (cfg.filter === 'invert') {
-    ctx.filter = `invert(${int * 100}%)`;
-  } else if (cfg.filter === 'neon_glow' || cfg.filter === 'pulse_glow') {
-    ctx.shadowColor = cfg.colorTint || '#38bdf8';
-    ctx.shadowBlur = int * 32;
-  } else if (cfg.filter === 'pixelate') {
-    ctx.filter = `contrast(${100 + int * 50}%) saturate(${100 + int * 50}%)`;
+const CHAR_SCRATCH_W = 1024;
+const CHAR_SCRATCH_H = 960;
+const CHAR_ANCHOR_X = 512;
+const CHAR_ANCHOR_Y = 820;
+
+let charScratchA: HTMLCanvasElement | null = null;
+let charScratchB: HTMLCanvasElement | null = null;
+let charScratchTint: HTMLCanvasElement | null = null;
+
+function ensureScratchCanvas(
+  slot: 'a' | 'b' | 'tint',
+  w: number = CHAR_SCRATCH_W,
+  h: number = CHAR_SCRATCH_H
+): { canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D } | null {
+  if (typeof document === 'undefined') return null;
+  let c = slot === 'a' ? charScratchA : slot === 'b' ? charScratchB : charScratchTint;
+  if (!c) {
+    c = document.createElement('canvas');
+    if (slot === 'a') charScratchA = c;
+    else if (slot === 'b') charScratchB = c;
+    else charScratchTint = c;
   }
+  if (c.width !== w || c.height !== h) {
+    c.width = w;
+    c.height = h;
+  }
+  const ctx = c.getContext('2d');
+  if (!ctx) return null;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+  ctx.globalAlpha = 1;
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.filter = 'none';
+  ctx.shadowBlur = 0;
+  ctx.shadowColor = 'transparent';
+  ctx.imageSmoothingEnabled = true;
+  return { canvas: c, ctx };
+}
+
+function makeTintedSprite(
+  srcCanvas: HTMLCanvasElement,
+  color: string,
+  w: number = srcCanvas.width,
+  h: number = srcCanvas.height
+): HTMLCanvasElement | null {
+  const res = ensureScratchCanvas('tint', w, h);
+  if (!res) return null;
+  const { canvas, ctx } = res;
+  ctx.drawImage(srcCanvas, 0, 0);
+  ctx.globalCompositeOperation = 'source-atop';
+  ctx.fillStyle = color;
+  ctx.fillRect(0, 0, w, h);
+  ctx.globalCompositeOperation = 'source-over';
+  return canvas;
+}
+
+function applySingleShaderPass(
+  srcCanvas: HTMLCanvasElement,
+  dstCtx: CanvasRenderingContext2D,
+  cfg: CharacterShaderConfig,
+  beatBounce: number,
+  timeSec: number
+): void {
+  const int = Math.max(0, Math.min(1, cfg.intensity ?? 0.75));
+  const spd = Math.max(0.2, Math.min(4, cfg.speed ?? 1));
+  const tint = cfg.colorTint || '#38bdf8';
+  const w = srcCanvas.width || CHAR_SCRATCH_W;
+  const h = srcCanvas.height || CHAR_SCRATCH_H;
+
+  dstCtx.save();
   if (cfg.blendMode && cfg.blendMode !== 'normal') {
-    ctx.globalCompositeOperation = cfg.blendMode;
+    dstCtx.globalCompositeOperation = cfg.blendMode;
   }
+
+  switch (cfg.filter) {
+    case 'neon_glow':
+    case 'pulse_glow': {
+      const pulseFactor =
+        cfg.filter === 'pulse_glow'
+          ? 0.45 + 0.55 * Math.max(beatBounce, 0.5 + 0.5 * Math.sin(timeSec * spd * Math.PI * 2.5))
+          : 1;
+      const glowAlpha = Math.min(1, (0.45 + int * 0.55) * pulseFactor);
+      const radius = Math.max(4, (8 + int * 24) * pulseFactor);
+      const tinted = makeTintedSprite(srcCanvas, tint, w, h);
+      if (tinted) {
+        dstCtx.save();
+        dstCtx.globalAlpha = glowAlpha * 0.85;
+        dstCtx.filter = `blur(${Math.round(radius * 0.55)}px)`;
+        dstCtx.drawImage(tinted, 0, 0);
+        // Tight bright rim pass
+        dstCtx.filter = `blur(${Math.max(2, Math.round(radius * 0.2))}px)`;
+        dstCtx.globalAlpha = glowAlpha * 0.65;
+        dstCtx.drawImage(tinted, 0, 0);
+        dstCtx.restore();
+      }
+      dstCtx.drawImage(srcCanvas, 0, 0);
+      // Subtle colored sheen over character
+      if (tinted) {
+        dstCtx.save();
+        dstCtx.globalCompositeOperation = 'source-atop';
+        dstCtx.globalAlpha = int * 0.22 * pulseFactor;
+        dstCtx.drawImage(tinted, 0, 0);
+        dstCtx.restore();
+      }
+      break;
+    }
+
+    case 'chromatic_aberration': {
+      const off = 2 + int * 18;
+      const jitter = Math.sin(timeSec * spd * 14) * (1 + int * 2);
+      const redGhost = makeTintedSprite(srcCanvas, cfg.colorTint || '#ff2a6d', w, h);
+      if (redGhost) {
+        dstCtx.save();
+        dstCtx.globalAlpha = 0.5 + int * 0.35;
+        dstCtx.drawImage(redGhost, -off + jitter, -int * 2);
+        dstCtx.restore();
+      }
+      const cyanGhost = makeTintedSprite(srcCanvas, '#05d9e8', w, h);
+      if (cyanGhost) {
+        dstCtx.save();
+        dstCtx.globalAlpha = 0.5 + int * 0.35;
+        dstCtx.drawImage(cyanGhost, off - jitter, int * 2);
+        dstCtx.restore();
+      }
+      dstCtx.drawImage(srcCanvas, 0, 0);
+      break;
+    }
+
+    case 'glitch': {
+      // Base sprite with mild color distortion
+      const frameBucket = Math.floor(timeSec * 22 * spd);
+      const glitchPulse = Math.abs(Math.sin(frameBucket * 1.73));
+      const shiftAmt = (4 + int * 26) * (0.45 + glitchPulse * 0.75);
+
+      // Chromatic ghost echoes behind slices
+      const ghostA = makeTintedSprite(srcCanvas, cfg.colorTint || '#ff2a6d', w, h);
+      if (ghostA) {
+        dstCtx.save();
+        dstCtx.globalAlpha = 0.38 * int;
+        dstCtx.drawImage(ghostA, -shiftAmt * 0.55, 0);
+        dstCtx.restore();
+      }
+      const ghostB = makeTintedSprite(srcCanvas, '#05d9e8', w, h);
+      if (ghostB) {
+        dstCtx.save();
+        dstCtx.globalAlpha = 0.38 * int;
+        dstCtx.drawImage(ghostB, shiftAmt * 0.55, 0);
+        dstCtx.restore();
+      }
+
+      // Draw horizontal displaced glitch strips across the character
+      const stripCount = 14;
+      const stripH = Math.ceil(h / stripCount);
+      for (let i = 0; i < stripCount; i++) {
+        const sy = i * stripH;
+        const hash = Math.sin(frameBucket * 12.9898 + i * 78.233) * 43758.5453;
+        const rand = hash - Math.floor(hash); // 0..1
+        const active = rand > 0.42 - int * 0.25;
+        const dx = active ? (rand - 0.5) * 2 * shiftAmt : 0;
+        dstCtx.drawImage(srcCanvas, 0, sy, w, stripH, dx, sy, w, stripH);
+      }
+
+      // Occasional horizontal scanline bar tint
+      if (int > 0.2) {
+        dstCtx.save();
+        dstCtx.globalCompositeOperation = 'source-atop';
+        dstCtx.fillStyle = cfg.colorTint || '#22d3ee';
+        dstCtx.globalAlpha = 0.16 * int;
+        for (let y = (frameBucket * 7) % 16; y < h; y += 16) {
+          dstCtx.fillRect(0, y, w, 3);
+        }
+        dstCtx.restore();
+      }
+      break;
+    }
+
+    case 'pixelate': {
+      const pixelStep = Math.max(2, Math.round(2 + int * 13));
+      const smallW = Math.max(16, Math.round(w / pixelStep));
+      const smallH = Math.max(16, Math.round(h / pixelStep));
+      const tiny = ensureScratchCanvas('tint', smallW, smallH);
+      if (tiny) {
+        tiny.ctx.imageSmoothingEnabled = false;
+        tiny.ctx.drawImage(srcCanvas, 0, 0, w, h, 0, 0, smallW, smallH);
+        dstCtx.imageSmoothingEnabled = false;
+        dstCtx.drawImage(tiny.canvas, 0, 0, smallW, smallH, 0, 0, w, h);
+        dstCtx.imageSmoothingEnabled = true;
+      } else {
+        dstCtx.drawImage(srcCanvas, 0, 0);
+      }
+      break;
+    }
+
+    case 'hologram': {
+      const flicker = 0.78 + 0.22 * Math.sin(timeSec * spd * 34);
+      const tinted = makeTintedSprite(srcCanvas, tint, w, h);
+      dstCtx.save();
+      dstCtx.globalAlpha = Math.max(0.35, 0.85 * flicker);
+      if (tinted) {
+        dstCtx.filter = `blur(${Math.round(3 + int * 8)}px)`;
+        dstCtx.globalAlpha = 0.45 * int * flicker;
+        dstCtx.drawImage(tinted, 0, 0);
+        dstCtx.filter = 'none';
+      }
+      dstCtx.globalAlpha = 0.78 * flicker;
+      dstCtx.drawImage(srcCanvas, Math.sin(timeSec * spd * 18) * int * 3, 0);
+      if (tinted) {
+        dstCtx.globalCompositeOperation = 'source-atop';
+        dstCtx.globalAlpha = 0.32 + int * 0.35;
+        dstCtx.drawImage(tinted, 0, 0);
+      }
+      // Animated hologram scanlines
+      dstCtx.globalCompositeOperation = 'destination-out';
+      dstCtx.globalAlpha = 0.28 + int * 0.32;
+      const offset = Math.floor((timeSec * spd * 45) % 8);
+      for (let y = offset; y < h; y += 8) {
+        dstCtx.fillRect(0, y, w, 2);
+      }
+      dstCtx.restore();
+      break;
+    }
+
+    case 'silhouette': {
+      const tinted = makeTintedSprite(srcCanvas, cfg.colorTint || '#09090B', w, h);
+      if (tinted) {
+        if (int > 0.15) {
+          dstCtx.save();
+          dstCtx.filter = `blur(${Math.round(int * 10)}px)`;
+          dstCtx.globalAlpha = 0.55 * int;
+          dstCtx.drawImage(tinted, 0, 0);
+          dstCtx.restore();
+        }
+        dstCtx.drawImage(srcCanvas, 0, 0);
+        dstCtx.save();
+        dstCtx.globalAlpha = Math.max(0.35, int);
+        dstCtx.drawImage(tinted, 0, 0);
+        dstCtx.restore();
+      } else {
+        dstCtx.drawImage(srcCanvas, 0, 0);
+      }
+      break;
+    }
+
+    case 'hue_shift': {
+      const deg = ((timeSec * spd * 120) + int * 180) % 360;
+      dstCtx.filter = `hue-rotate(${Math.round(deg)}deg) saturate(${Math.round(100 + int * 75)}%)`;
+      dstCtx.drawImage(srcCanvas, 0, 0);
+      break;
+    }
+
+    case 'vignette': {
+      dstCtx.drawImage(srcCanvas, 0, 0);
+      dstCtx.save();
+      dstCtx.globalCompositeOperation = 'source-atop';
+      const cx = CHAR_ANCHOR_X;
+      const cy = CHAR_ANCHOR_Y - 190;
+      const outerR = Math.max(110, 290 - int * 70);
+      const grad = dstCtx.createRadialGradient(cx, cy, Math.max(24, outerR * 0.28), cx, cy, outerR);
+      grad.addColorStop(0, 'rgba(0,0,0,0)');
+      grad.addColorStop(1, cfg.colorTint && cfg.colorTint !== '#38bdf8' ? cfg.colorTint : '#000000');
+      dstCtx.globalAlpha = 0.35 + int * 0.65;
+      dstCtx.fillStyle = grad;
+      dstCtx.fillRect(0, 0, w, h);
+      dstCtx.restore();
+      break;
+    }
+
+    case 'grayscale':
+    case 'sepia':
+    case 'invert': {
+      dstCtx.filter = `${cfg.filter}(${Math.round(int * 100)}%)`;
+      dstCtx.drawImage(srcCanvas, 0, 0);
+      dstCtx.filter = 'none';
+      if (cfg.colorTint && cfg.colorTint.toLowerCase() !== '#ffffff') {
+        const tinted = makeTintedSprite(srcCanvas, cfg.colorTint, w, h);
+        if (tinted) {
+          dstCtx.save();
+          dstCtx.globalCompositeOperation = 'source-atop';
+          dstCtx.globalAlpha = int * 0.18;
+          dstCtx.drawImage(tinted, 0, 0);
+          dstCtx.restore();
+        }
+      }
+      break;
+    }
+
+    default:
+      dstCtx.drawImage(srcCanvas, 0, 0);
+      break;
+  }
+
+  dstCtx.restore();
 }
 
 export function drawCharacter(
@@ -450,10 +736,101 @@ export function drawCharacter(
   camY: number,
   poseProgress: number = 0.5, // 0..1
   isPlayerSlot: boolean = false,
-  shaderConfig?: CharacterShaderConfig
+  shaderConfig?: CharacterShaderConfig | CharacterShaderConfig[],
+  timeSec?: number,
+  holdActive: boolean = false,
+  holdTime: number = 0
 ): void {
+  const activeShaders = (Array.isArray(shaderConfig) ? shaderConfig : shaderConfig ? [shaderConfig] : []).filter(
+    (sh) => Boolean(sh) && sh.enabled !== false && sh.filter !== 'none' && (sh.intensity ?? 1) > 0
+  );
+
+  if (activeShaders.length === 0) {
+    drawCharacterCore(
+      ctx,
+      char,
+      worldX,
+      worldY,
+      pose,
+      beatBounce,
+      camX,
+      camY,
+      poseProgress,
+      isPlayerSlot,
+      holdActive,
+      holdTime
+    );
+    return;
+  }
+
+  const bufA = ensureScratchCanvas('a');
+  if (!bufA) {
+    drawCharacterCore(
+      ctx,
+      char,
+      worldX,
+      worldY,
+      pose,
+      beatBounce,
+      camX,
+      camY,
+      poseProgress,
+      isPlayerSlot,
+      holdActive,
+      holdTime
+    );
+    return;
+  }
+
+  // Render clean character onto offscreen scratch buffer A anchored at (CHAR_ANCHOR_X, CHAR_ANCHOR_Y)
+  drawCharacterCore(
+    bufA.ctx,
+    char,
+    CHAR_ANCHOR_X,
+    CHAR_ANCHOR_Y,
+    pose,
+    beatBounce,
+    0,
+    0,
+    poseProgress,
+    isPlayerSlot,
+    holdActive,
+    holdTime
+  );
+
+  let currentSrc = bufA.canvas;
+  const nowSec = timeSec ?? (typeof performance !== 'undefined' ? performance.now() / 1000 : 0);
+
+  for (let i = 0; i < activeShaders.length; i++) {
+    const sh = activeShaders[i];
+    const targetSlot = currentSrc === bufA.canvas ? 'b' : 'a';
+    const nextBuf = ensureScratchCanvas(targetSlot);
+    if (!nextBuf) break;
+    applySingleShaderPass(currentSrc, nextBuf.ctx, sh, beatBounce, nowSec);
+    currentSrc = nextBuf.canvas;
+  }
+
+  const screenX = worldX - camX;
+  const screenY = worldY - camY;
   ctx.save();
-  applyCharacterShader(ctx, shaderConfig);
+  ctx.drawImage(currentSrc, screenX - CHAR_ANCHOR_X, screenY - CHAR_ANCHOR_Y);
+  ctx.restore();
+}
+
+function drawCharacterCore(
+  ctx: CanvasRenderingContext2D,
+  char: CharacterConfig,
+  worldX: number,
+  worldY: number,
+  pose: CharacterPose,
+  beatBounce: number,
+  camX: number,
+  camY: number,
+  poseProgress: number = 0.5, // 0..1
+  isPlayerSlot: boolean = false,
+  holdActive: boolean = false,
+  holdTime: number = 0
+): void {
   const { frames: resolvedFrames, anim, isIdleLike } = resolveCharacterPoseData(char, pose);
   const idleAnim = char.animations.idle;
   const effectiveFlipX = char.isPsychFormat && isPlayerSlot ? !char.flipX : char.flipX;
@@ -489,18 +866,31 @@ export function drawCharacter(
     const relOffY = ((anim.offsetY || 0) - (idleAnim?.offsetY || 0)) * worldScale;
 
     ctx.save();
-    applyCharacterShader(ctx, shaderConfig);
     ctx.translate(worldX - camX + relOffX, worldY - camY + relOffY);
     ctx.scale(effectiveFlipX ? -1 : 1, 1);
 
-    const squash = isIdleLike || lowerPose === 'deathloop' ? 1 - beatBounce * 0.055 : 1;
-    const stretch = isIdleLike || lowerPose === 'deathloop' ? 1 + beatBounce * 0.045 : 1;
+    const isSustainHold = holdActive && !isIdleLike;
+    const holdFade = isSustainHold ? Math.min(1, holdTime / 0.14) : 0;
+    const holdBreath = isSustainHold
+      ? (Math.sin(holdTime * 14.5) * 0.011 + Math.sin(holdTime * 4.8) * 0.012 + beatBounce * 0.018) * holdFade
+      : 0;
+    const squash =
+      isIdleLike || lowerPose === 'deathloop'
+        ? 1 - beatBounce * 0.055
+        : 1 + holdBreath;
+    const stretch =
+      isIdleLike || lowerPose === 'deathloop'
+        ? 1 + beatBounce * 0.045
+        : 1 - holdBreath * 0.72;
     ctx.scale(stretch, squash);
 
     if (sheetImg && frames && frames.length > 0) {
-      const idx = anim.loop
-        ? Math.floor((poseProgress * frames.length) % frames.length)
-        : Math.min(frames.length - 1, Math.floor(poseProgress * frames.length));
+      const safeProg = Math.max(0, poseProgress);
+      const isHoldLoopPose = lowerPose.endsWith('-loop') || lowerPose.endsWith('-hold');
+      const idx =
+        anim.loop || isHoldLoopPose
+          ? Math.floor((safeProg * frames.length) % frames.length)
+          : Math.min(frames.length - 1, Math.floor(safeProg * frames.length));
       const f = frames[Math.max(0, idx)];
       const uprightW = f.rotated ? f.height : f.width;
       const uprightH = f.rotated ? f.width : f.height;
@@ -534,22 +924,33 @@ export function drawCharacter(
   const drawY = worldY - camY + anim.offsetY;
 
   ctx.save();
-  applyCharacterShader(ctx, shaderConfig);
   ctx.translate(drawX, drawY);
   ctx.scale((effectiveFlipX ? -1 : 1) * scale, scale);
 
-  // Subtle idle / deathLoop squash & stretch on beat
-  const squash = isIdleLike || lowerPose === 'deathloop' ? 1 - beatBounce * 0.055 : 1;
-  const stretch = isIdleLike || lowerPose === 'deathloop' ? 1 + beatBounce * 0.045 : 1;
+  // Subtle idle / deathLoop squash & stretch on beat, plus alive grounded vocal breath on long holds
+  const isSustainHold = holdActive && !isIdleLike;
+  const holdFade = isSustainHold ? Math.min(1, holdTime / 0.14) : 0;
+  const holdBreath = isSustainHold
+    ? (Math.sin(holdTime * 14.5) * 0.015 + Math.sin(holdTime * 4.8) * 0.016 + beatBounce * 0.022) * holdFade
+    : 0;
+  const squash =
+    isIdleLike || lowerPose === 'deathloop'
+      ? 1 - beatBounce * 0.055
+      : 1 + holdBreath;
+  const stretch =
+    isIdleLike || lowerPose === 'deathloop'
+      ? 1 + beatBounce * 0.045
+      : 1 - holdBreath * 0.72;
   ctx.scale(stretch, squash);
 
   // Directional lean during sing / extra poses (for procedural fallback characters)
+  const holdLeanPulse = isSustainHold ? (Math.sin(holdTime * 12) * 2.2 + beatBounce * 3.0) * holdFade : 0;
   let leanX = 0;
   let leanY = 0;
-  if (lowerPose.includes('left')) leanX = -16;
-  else if (lowerPose.includes('right')) leanX = 16;
-  else if (lowerPose.includes('up') || lowerPose === 'hey' || lowerPose === 'cheer') leanY = -16;
-  else if (lowerPose.includes('down') || lowerPose === 'dodge' || lowerPose === 'hurt') leanY = 16;
+  if (lowerPose.includes('left')) leanX = -16 - holdLeanPulse;
+  else if (lowerPose.includes('right')) leanX = 16 + holdLeanPulse;
+  else if (lowerPose.includes('up') || lowerPose === 'hey' || lowerPose === 'cheer') leanY = -16 - holdLeanPulse;
+  else if (lowerPose.includes('down') || lowerPose === 'dodge' || lowerPose === 'hurt') leanY = 16 + holdLeanPulse;
   else if (lowerPose === 'attack') leanX = -22;
   else if (lowerPose === 'firstdeath') leanY = 12;
   else if (lowerPose === 'deathconfirm') leanY = -14;
@@ -1132,7 +1533,193 @@ export function drawProceduralHealthIcon(
   ctx.restore();
 }
 
+export type HealthIconState = 'normal' | 'danger' | 'winning';
+
+export interface IconSheetInfo {
+  frameCount: number;
+  layout: 'sparrow' | 'horizontal' | 'vertical' | 'single';
+  hasDanger: boolean;
+  hasWinning: boolean;
+  cols: number;
+  rows: number;
+  isPixelLikely: boolean;
+}
+
+export function inspectIconImage(
+  img: HTMLImageElement,
+  sparrowAnims?: CharacterConfig['iconSparrowAnims']
+): IconSheetInfo {
+  if (sparrowAnims && (sparrowAnims.normal?.length || sparrowAnims.danger?.length || sparrowAnims.winning?.length)) {
+    const hasDanger = Boolean(sparrowAnims.danger?.length);
+    const hasWinning = Boolean(sparrowAnims.winning?.length);
+    const count = (sparrowAnims.normal?.length ? 1 : 0) + (hasDanger ? 1 : 0) + (hasWinning ? 1 : 0);
+    const sampleFr = sparrowAnims.normal?.[0] || sparrowAnims.danger?.[0] || sparrowAnims.winning?.[0];
+    const isPixelLikely = Boolean(sampleFr && sampleFr.width <= 64 && sampleFr.height <= 64);
+    return {
+      frameCount: Math.max(1, count),
+      layout: 'sparrow',
+      hasDanger,
+      hasWinning,
+      cols: Math.max(1, count),
+      rows: 1,
+      isPixelLikely,
+    };
+  }
+
+  const w = Math.max(1, img.naturalWidth);
+  const h = Math.max(1, img.naturalHeight);
+  const aspect = w / h;
+
+  if (aspect >= 1.65) {
+    const cols = Math.max(2, Math.round(aspect));
+    const cellW = w / cols;
+    return {
+      frameCount: cols,
+      layout: 'horizontal',
+      hasDanger: cols >= 2,
+      hasWinning: cols >= 3,
+      cols,
+      rows: 1,
+      isPixelLikely: cellW <= 64 && h <= 64,
+    };
+  }
+
+  const invAspect = h / w;
+  if (invAspect >= 1.65) {
+    const rows = Math.max(2, Math.round(invAspect));
+    const cellH = h / rows;
+    return {
+      frameCount: rows,
+      layout: 'vertical',
+      hasDanger: rows >= 2,
+      hasWinning: rows >= 3,
+      cols: 1,
+      rows,
+      isPixelLikely: w <= 64 && cellH <= 64,
+    };
+  }
+
+  return {
+    frameCount: 1,
+    layout: 'single',
+    hasDanger: false,
+    hasWinning: false,
+    cols: 1,
+    rows: 1,
+    isPixelLikely: w <= 64 && h <= 64,
+  };
+}
+
+export function drawHealthIcon(
+  ctx: CanvasRenderingContext2D,
+  charCfg: CharacterConfig,
+  state: HealthIconState = 'normal',
+  targetSize: number = 70,
+  animTimeSec: number = 0
+): void {
+  const iconImg = charCfg.iconUrl ? getCachedImage(charCfg.iconUrl) : null;
+  if (!iconImg || iconImg.naturalWidth <= 0 || iconImg.naturalHeight <= 0) {
+    drawProceduralHealthIcon(ctx, charCfg, state === 'danger', targetSize * 0.36);
+    return;
+  }
+
+  const info = inspectIconImage(iconImg, charCfg.iconSparrowAnims);
+  const iconScale = Math.max(0.45, Math.min(1.65, charCfg.iconScale ?? 1));
+  const offX = charCfg.iconOffsets?.[0] ?? 0;
+  const offY = charCfg.iconOffsets?.[1] ?? 0;
+
+  ctx.save();
+  if (charCfg.iconFlipX) ctx.scale(-1, 1);
+  if (offX !== 0 || offY !== 0) ctx.translate(offX, offY);
+  if (iconScale !== 1) ctx.scale(iconScale, iconScale);
+
+  const prevSmoothing = ctx.imageSmoothingEnabled;
+  if (charCfg.iconPixel || info.isPixelLikely) {
+    ctx.imageSmoothingEnabled = false;
+  }
+
+  if (info.layout === 'sparrow' && charCfg.iconSparrowAnims) {
+    const seq =
+      (state === 'winning' && charCfg.iconSparrowAnims.winning) ||
+      (state === 'danger' && charCfg.iconSparrowAnims.danger) ||
+      charCfg.iconSparrowAnims.normal ||
+      charCfg.iconSparrowAnims.danger ||
+      charCfg.iconSparrowAnims.winning;
+    if (seq && seq.length > 0) {
+      const idx = Math.floor(Math.max(0, animTimeSec) * 24) % seq.length;
+      const fr = seq[idx] || seq[0];
+      const fw = Math.max(1, fr.frameWidth || (fr.rotated ? fr.height : fr.width));
+      const fh = Math.max(1, fr.frameHeight || (fr.rotated ? fr.width : fr.height));
+      const fitScale = targetSize / Math.max(fw, fh);
+      const drawX = (-fw / 2 - (fr.frameX || 0)) * fitScale;
+      const drawY = (-fh / 2 - (fr.frameY || 0)) * fitScale;
+
+      if (fr.rotated) {
+        ctx.save();
+        ctx.translate(drawX, drawY + fr.width * fitScale);
+        ctx.rotate(-Math.PI / 2);
+        ctx.drawImage(
+          iconImg,
+          fr.x,
+          fr.y,
+          fr.width,
+          fr.height,
+          0,
+          0,
+          fr.width * fitScale,
+          fr.height * fitScale
+        );
+        ctx.restore();
+      } else {
+        ctx.drawImage(
+          iconImg,
+          fr.x,
+          fr.y,
+          fr.width,
+          fr.height,
+          drawX,
+          drawY,
+          fr.width * fitScale,
+          fr.height * fitScale
+        );
+      }
+      ctx.imageSmoothingEnabled = prevSmoothing;
+      ctx.restore();
+      return;
+    }
+  }
+
+  let sx = 0;
+  let sy = 0;
+  let sw = iconImg.naturalWidth;
+  let sh = iconImg.naturalHeight;
+
+  if (info.layout === 'horizontal') {
+    const colW = iconImg.naturalWidth / info.cols;
+    let frameIdx = 0;
+    if (state === 'danger' && info.cols >= 2) frameIdx = 1;
+    else if (state === 'winning' && info.cols >= 3) frameIdx = 2;
+    sx = colW * frameIdx;
+    sw = colW;
+  } else if (info.layout === 'vertical') {
+    const rowH = iconImg.naturalHeight / info.rows;
+    let frameIdx = 0;
+    if (state === 'danger' && info.rows >= 2) frameIdx = 1;
+    else if (state === 'winning' && info.rows >= 3) frameIdx = 2;
+    sy = rowH * frameIdx;
+    sh = rowH;
+  }
+
+  const fitScale = targetSize / Math.max(sw, sh);
+  const dw = sw * fitScale;
+  const dh = sh * fitScale;
+  ctx.drawImage(iconImg, sx, sy, sw, sh, -dw / 2, -dh / 2, dw, dh);
+  ctx.imageSmoothingEnabled = prevSmoothing;
+  ctx.restore();
+}
+
 const iconDataUrlCache = new Map<string, string>();
+const singleIconFrameCache = new Map<string, string>();
 let sharedIconCanvas: HTMLCanvasElement | null = null;
 
 export function getCachedHealthIconDataUrl(
@@ -1140,7 +1727,7 @@ export function getCachedHealthIconDataUrl(
   fallbackColor: string,
   dadName: string
 ): string {
-  const key = `${charCfg?.id || dadName}__${charCfg?.style || 'custom'}__${charCfg?.healthIconColor || fallbackColor}__${charCfg?.iconUrl || ''}`;
+  const key = `${charCfg?.id || dadName}__${charCfg?.style || 'custom'}__${charCfg?.healthIconColor || fallbackColor}__${charCfg?.iconUrl || ''}__${charCfg?.iconPixel ? 1 : 0}__${charCfg?.iconSparrowAnims ? 1 : 0}`;
   const cached = iconDataUrlCache.get(key);
   if (cached) return cached;
 
@@ -1154,10 +1741,11 @@ export function getCachedHealthIconDataUrl(
 
   ctx.clearRect(0, 0, 48, 48);
   const img = charCfg?.iconUrl ? getCachedImage(charCfg.iconUrl) : null;
-  if (img && img.naturalWidth >= 100) {
-    const halfW = img.naturalWidth / 2;
-    const srcW = img.naturalWidth >= img.naturalHeight * 1.5 ? halfW : img.naturalWidth;
-    ctx.drawImage(img, 0, 0, srcW, img.naturalHeight, 2, 2, 44, 44);
+  if (charCfg && img && img.naturalWidth > 0 && img.naturalHeight > 0) {
+    ctx.save();
+    ctx.translate(24, 24);
+    drawHealthIcon(ctx, charCfg, 'normal', 44, 0);
+    ctx.restore();
     const dataUrl = sharedIconCanvas.toDataURL();
     iconDataUrlCache.set(key, dataUrl);
     return dataUrl;
@@ -1186,6 +1774,447 @@ export function getCachedHealthIconDataUrl(
     iconDataUrlCache.set(key, dataUrl);
   }
   return dataUrl;
+}
+
+export function getSingleIconFrameDataUrl(iconUrl?: string): string | undefined {
+  if (!iconUrl) return undefined;
+  const cached = singleIconFrameCache.get(iconUrl);
+  if (cached) return cached;
+
+  const img = getCachedImage(iconUrl);
+  if (!img || img.naturalWidth <= 0 || img.naturalHeight <= 0) return iconUrl;
+
+  const info = inspectIconImage(img);
+  if (info.layout === 'single') {
+    singleIconFrameCache.set(iconUrl, iconUrl);
+    return iconUrl;
+  }
+
+  const canvas = document.createElement('canvas');
+  canvas.width = 64;
+  canvas.height = 64;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return iconUrl;
+
+  const sw = info.layout === 'horizontal' ? img.naturalWidth / info.cols : img.naturalWidth;
+  const sh = info.layout === 'vertical' ? img.naturalHeight / info.rows : img.naturalHeight;
+  const scale = 60 / Math.max(sw, sh);
+  const dw = sw * scale;
+  const dh = sh * scale;
+  ctx.imageSmoothingEnabled = !info.isPixelLikely;
+  ctx.drawImage(img, 0, 0, sw, sh, (64 - dw) / 2, (64 - dh) / 2, dw, dh);
+  const out = canvas.toDataURL();
+  singleIconFrameCache.set(iconUrl, out);
+  return out;
+}
+
+export async function extractDominantColorFromIcon(
+  iconUrl: string,
+  sparrowAnims?: CharacterConfig['iconSparrowAnims']
+): Promise<string | null> {
+  if (!iconUrl) return null;
+  try {
+    await preloadImage(iconUrl);
+    const img = getCachedImage(iconUrl);
+    if (!img || img.naturalWidth <= 0 || img.naturalHeight <= 0) return null;
+    const canvas = document.createElement('canvas');
+    canvas.width = 48;
+    canvas.height = 48;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return null;
+
+    const info = inspectIconImage(img, sparrowAnims);
+    if (info.layout === 'sparrow' && sparrowAnims?.normal?.[0]) {
+      const fr = sparrowAnims.normal[0];
+      ctx.drawImage(img, fr.x, fr.y, fr.width, fr.height, 0, 0, 48, 48);
+    } else {
+      const sw = info.layout === 'horizontal' ? img.naturalWidth / info.cols : img.naturalWidth;
+      const sh = info.layout === 'vertical' ? img.naturalHeight / info.rows : img.naturalHeight;
+      ctx.drawImage(img, 0, 0, sw, sh, 0, 0, 48, 48);
+    }
+
+    const data = ctx.getImageData(0, 0, 48, 48).data;
+    const buckets = new Map<string, { rSum: number; gSum: number; bSum: number; weight: number }>();
+
+    for (let i = 0; i < data.length; i += 4) {
+      const a = data[i + 3];
+      if (a < 120) continue;
+      const r = data[i];
+      const g = data[i + 1];
+      const b = data[i + 2];
+      const maxC = Math.max(r, g, b);
+      const minC = Math.min(r, g, b);
+      // Skip black outlines and near-white highlights
+      if (maxC < 26) continue;
+      if (minC > 238) continue;
+
+      const sat = maxC > 0 ? (maxC - minC) / maxC : 0;
+      const weight = (a / 255) * (0.35 + sat * 1.85);
+      const key = `${r >> 4}_${g >> 4}_${b >> 4}`;
+      const existing = buckets.get(key) || { rSum: 0, gSum: 0, bSum: 0, weight: 0 };
+      existing.rSum += r * weight;
+      existing.gSum += g * weight;
+      existing.bSum += b * weight;
+      existing.weight += weight;
+      buckets.set(key, existing);
+    }
+
+    if (buckets.size === 0) return null;
+    let best: { rSum: number; gSum: number; bSum: number; weight: number } | null = null;
+    for (const b of buckets.values()) {
+      if (!best || b.weight > best.weight) best = b;
+    }
+    if (!best || best.weight <= 0) return null;
+
+    const toHex = (v: number) =>
+      Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, '0');
+    return `#${toHex(best.rSum / best.weight)}${toHex(best.gSum / best.weight)}${toHex(best.bSum / best.weight)}`.toUpperCase();
+  } catch {
+    return null;
+  }
+}
+
+export async function combineNormalDangerIconsToUrl(
+  normalFile: File,
+  dangerFile: File,
+  winningFile?: File
+): Promise<{ url: string; isPixel: boolean } | null> {
+  const loadFileImg = (file: File) =>
+    new Promise<HTMLImageElement | null>((resolve) => {
+      const tmpUrl = URL.createObjectURL(file);
+      const img = new Image();
+      img.onload = () => {
+        URL.revokeObjectURL(tmpUrl);
+        resolve(img);
+      };
+      img.onerror = () => {
+        URL.revokeObjectURL(tmpUrl);
+        resolve(null);
+      };
+      img.src = tmpUrl;
+    });
+
+  const [normImg, dangImg, winImg] = await Promise.all([
+    loadFileImg(normalFile),
+    loadFileImg(dangerFile),
+    winningFile ? loadFileImg(winningFile) : Promise.resolve(null),
+  ]);
+  if (!normImg || !dangImg) return null;
+
+  const isPixel =
+    normImg.naturalWidth <= 64 &&
+    normImg.naturalHeight <= 64 &&
+    dangImg.naturalWidth <= 64 &&
+    dangImg.naturalHeight <= 64;
+  const maxDim = Math.max(
+    normImg.naturalWidth,
+    normImg.naturalHeight,
+    dangImg.naturalWidth,
+    dangImg.naturalHeight,
+    winImg ? winImg.naturalWidth : 0,
+    winImg ? winImg.naturalHeight : 0,
+    isPixel ? 32 : 150
+  );
+  const cellSize = Math.min(256, maxDim);
+  const cols = winImg ? 3 : 2;
+  const canvas = document.createElement('canvas');
+  canvas.width = cellSize * cols;
+  canvas.height = cellSize;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+  ctx.imageSmoothingEnabled = !isPixel;
+
+  const drawCell = (img: HTMLImageElement, colIdx: number) => {
+    const scale = (cellSize * 0.92) / Math.max(1, img.naturalWidth, img.naturalHeight);
+    const dw = img.naturalWidth * scale;
+    const dh = img.naturalHeight * scale;
+    const dx = colIdx * cellSize + (cellSize - dw) / 2;
+    const dy = (cellSize - dh) / 2;
+    ctx.drawImage(img, 0, 0, img.naturalWidth, img.naturalHeight, dx, dy, dw, dh);
+  };
+
+  drawCell(normImg, 0);
+  drawCell(dangImg, 1);
+  if (winImg) drawCell(winImg, 2);
+
+  const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'));
+  if (!blob) return null;
+  return { url: URL.createObjectURL(blob), isPixel };
+}
+
+export interface HealthBarMetrics {
+  detectedMode: 'overlay' | 'tinted' | 'underlay';
+  insetLeft: number;
+  insetRight: number;
+  insetTop: number;
+  insetBottom: number;
+  isPixelLikely: boolean;
+}
+
+const healthBarMetricsCache = new WeakMap<HTMLImageElement, HealthBarMetrics>();
+let sharedHealthBarTintCanvas: HTMLCanvasElement | null = null;
+
+export function inspectHealthBarImage(img: HTMLImageElement): HealthBarMetrics {
+  const cached = healthBarMetricsCache.get(img);
+  if (cached) return cached;
+
+  const fallback: HealthBarMetrics = {
+    detectedMode: 'overlay',
+    insetLeft: 0.008,
+    insetRight: 0.008,
+    insetTop: 0.18,
+    insetBottom: 0.18,
+    isPixelLikely: img.naturalHeight <= 24 || img.naturalWidth <= 240,
+  };
+
+  if (img.naturalWidth <= 0 || img.naturalHeight <= 0) return fallback;
+
+  try {
+    const cw = Math.min(256, Math.max(32, img.naturalWidth));
+    const ch = Math.max(12, Math.round((cw * img.naturalHeight) / img.naturalWidth));
+    const c = document.createElement('canvas');
+    c.width = cw;
+    c.height = ch;
+    const ctx = c.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return fallback;
+    ctx.drawImage(img, 0, 0, cw, ch);
+    const data = ctx.getImageData(0, 0, cw, ch).data;
+
+    const pxAt = (x: number, y: number) => {
+      const ix = Math.max(0, Math.min(cw - 1, x));
+      const iy = Math.max(0, Math.min(ch - 1, y));
+      const idx = (iy * cw + ix) * 4;
+      const r = data[idx];
+      const g = data[idx + 1];
+      const b = data[idx + 2];
+      const a = data[idx + 3];
+      const luma = 0.299 * r + 0.587 * g + 0.114 * b;
+      return { r, g, b, a, luma };
+    };
+
+    let alphaSum = 0;
+    let lumaSum = 0;
+    let opaqueCount = 0;
+    let sampleCount = 0;
+    const x0 = Math.floor(cw * 0.35);
+    const x1 = Math.ceil(cw * 0.65);
+    const y0 = Math.floor(ch * 0.38);
+    const y1 = Math.ceil(ch * 0.62);
+    for (let y = y0; y <= y1; y++) {
+      for (let x = x0; x <= x1; x++) {
+        const p = pxAt(x, y);
+        alphaSum += p.a;
+        if (p.a >= 65) {
+          lumaSum += p.luma;
+          opaqueCount++;
+        }
+        sampleCount++;
+      }
+    }
+
+    const centerAlpha = sampleCount > 0 ? alphaSum / sampleCount : 0;
+    const centerLuma = opaqueCount > 0 ? lumaSum / opaqueCount : 0;
+    const detectedMode: HealthBarMetrics['detectedMode'] =
+      centerAlpha < 65 ? 'overlay' : centerLuma >= 188 ? 'tinted' : 'underlay';
+
+    const cx = Math.floor(cw / 2);
+    const cy = Math.floor(ch / 2);
+    const isBoundary = (p: { a: number; luma: number }) =>
+      detectedMode === 'overlay'
+        ? p.a >= 95
+        : p.a < 50 || p.luma < 90;
+
+    let leftPx = 0;
+    for (let x = cx; x >= 0; x--) {
+      if (isBoundary(pxAt(x, cy))) {
+        leftPx = x + 1;
+        break;
+      }
+    }
+    let rightPx = cw - 1;
+    for (let x = cx; x < cw; x++) {
+      if (isBoundary(pxAt(x, cy))) {
+        rightPx = x - 1;
+        break;
+      }
+    }
+    let topPx = 0;
+    for (let y = cy; y >= 0; y--) {
+      if (isBoundary(pxAt(cx, y))) {
+        topPx = y + 1;
+        break;
+      }
+    }
+    let bottomPx = ch - 1;
+    for (let y = cy; y < ch; y++) {
+      if (isBoundary(pxAt(cx, y))) {
+        bottomPx = y - 1;
+        break;
+      }
+    }
+
+    const rawInsetL = leftPx / cw;
+    const rawInsetR = (cw - 1 - rightPx) / cw;
+    const rawInsetT = topPx / ch;
+    const rawInsetB = (ch - 1 - bottomPx) / ch;
+
+    const validX = rawInsetL + rawInsetR < 0.36;
+    const validY = rawInsetT + rawInsetB < 0.72 && bottomPx >= topPx;
+
+    const metrics: HealthBarMetrics = {
+      detectedMode,
+      insetLeft: validX ? Math.max(0.005, Math.min(0.18, rawInsetL)) : 0.01,
+      insetRight: validX ? Math.max(0.005, Math.min(0.18, rawInsetR)) : 0.01,
+      insetTop: validY ? Math.max(0.04, Math.min(0.36, rawInsetT)) : 0.18,
+      insetBottom: validY ? Math.max(0.04, Math.min(0.36, rawInsetB)) : 0.18,
+      isPixelLikely: img.naturalHeight <= 24 || img.naturalWidth <= 240,
+    };
+    healthBarMetricsCache.set(img, metrics);
+    return metrics;
+  } catch {
+    healthBarMetricsCache.set(img, fallback);
+    return fallback;
+  }
+}
+
+export function drawCustomHealthBar(
+  ctx: CanvasRenderingContext2D,
+  options: {
+    centerX: number;
+    barY: number;
+    bfPercent: number;
+    dadColor: string;
+    bfColor: string;
+    customBar?: CustomHealthBarConfig | null;
+    fallbackWidth?: number;
+    fallbackHeight?: number;
+  }
+): { barX: number; barY: number; barW: number; barH: number } {
+  const {
+    centerX,
+    barY,
+    bfPercent,
+    dadColor,
+    bfColor,
+    customBar,
+    fallbackWidth = 590,
+    fallbackHeight = 19,
+  } = options;
+  const clampedBf = Math.max(0, Math.min(1, bfPercent));
+
+  const mainImg = customBar?.imageUrl ? getCachedImage(customBar.imageUrl) : null;
+  if (!customBar || !mainImg || mainImg.naturalWidth <= 0 || mainImg.naturalHeight <= 0) {
+    const barX = centerX - fallbackWidth / 2;
+    ctx.save();
+    ctx.fillStyle = '#000000';
+    ctx.fillRect(barX - 5, barY - 5, fallbackWidth + 10, fallbackHeight + 10);
+    ctx.fillStyle = dadColor;
+    ctx.fillRect(barX, barY, fallbackWidth * (1 - clampedBf), fallbackHeight);
+    ctx.fillStyle = bfColor;
+    ctx.fillRect(barX + fallbackWidth * (1 - clampedBf), barY, fallbackWidth * clampedBf, fallbackHeight);
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.22)';
+    ctx.fillRect(barX, barY, fallbackWidth, Math.max(2, Math.round(fallbackHeight * 0.2)));
+    ctx.restore();
+    return { barX, barY, barW: fallbackWidth, barH: fallbackHeight };
+  }
+
+  const overlayImg = customBar.overlayUrl ? getCachedImage(customBar.overlayUrl) : null;
+  const metrics = inspectHealthBarImage(mainImg);
+  const scale = Math.max(0.5, Math.min(2.0, customBar.scale ?? 1));
+  const offsetY = customBar.offsetY ?? 0;
+  const isPixel = Boolean(customBar.pixelArt || metrics.isPixelLikely);
+
+  const dw = (fallbackWidth + 12) * scale;
+  const dh = Math.max(14, dw * (mainImg.naturalHeight / Math.max(1, mainImg.naturalWidth)));
+  const centerY = barY + fallbackHeight / 2 + offsetY;
+  const imgX = centerX - dw / 2;
+  const imgY = centerY - dh / 2;
+
+  const relFillX = dw * metrics.insetLeft;
+  const relFillY = dh * metrics.insetTop;
+  const fillW = Math.max(40, dw * (1 - metrics.insetLeft - metrics.insetRight));
+  const fillH = Math.max(8, dh * (1 - metrics.insetTop - metrics.insetBottom));
+  const fillX = imgX + relFillX;
+  const fillY = imgY + relFillY;
+  const dadW = fillW * (1 - clampedBf);
+  const bfW = fillW * clampedBf;
+
+  const mode =
+    !customBar.mode || customBar.mode === 'auto' ? metrics.detectedMode : customBar.mode;
+
+  ctx.save();
+  const prevSmoothing = ctx.imageSmoothingEnabled;
+  if (isPixel) ctx.imageSmoothingEnabled = false;
+
+  if (mode === 'tinted') {
+    const cw = Math.max(32, Math.min(1400, Math.ceil(dw)));
+    const ch = Math.max(12, Math.min(400, Math.ceil(dh)));
+    if (!sharedHealthBarTintCanvas) {
+      sharedHealthBarTintCanvas = document.createElement('canvas');
+    }
+    if (sharedHealthBarTintCanvas.width !== cw || sharedHealthBarTintCanvas.height !== ch) {
+      sharedHealthBarTintCanvas.width = cw;
+      sharedHealthBarTintCanvas.height = ch;
+    }
+    const tCtx = sharedHealthBarTintCanvas.getContext('2d');
+    if (tCtx) {
+      tCtx.clearRect(0, 0, cw, ch);
+      tCtx.imageSmoothingEnabled = !isPixel;
+      tCtx.drawImage(mainImg, 0, 0, cw, ch);
+      tCtx.save();
+      tCtx.beginPath();
+      tCtx.rect(
+        cw * metrics.insetLeft,
+        ch * metrics.insetTop,
+        cw * (1 - metrics.insetLeft - metrics.insetRight),
+        ch * (1 - metrics.insetTop - metrics.insetBottom)
+      );
+      tCtx.clip();
+      tCtx.globalCompositeOperation = 'multiply';
+      tCtx.fillStyle = dadColor;
+      tCtx.fillRect(cw * metrics.insetLeft, ch * metrics.insetTop, cw * (1 - metrics.insetLeft - metrics.insetRight) * (1 - clampedBf), ch);
+      tCtx.fillStyle = bfColor;
+      tCtx.fillRect(
+        cw * metrics.insetLeft + cw * (1 - metrics.insetLeft - metrics.insetRight) * (1 - clampedBf),
+        ch * metrics.insetTop,
+        cw * (1 - metrics.insetLeft - metrics.insetRight) * clampedBf + 1,
+        ch
+      );
+      tCtx.restore();
+      ctx.drawImage(sharedHealthBarTintCanvas, imgX, imgY, dw, dh);
+    } else {
+      ctx.drawImage(mainImg, imgX, imgY, dw, dh);
+    }
+  } else if (mode === 'underlay') {
+    ctx.drawImage(mainImg, imgX, imgY, dw, dh);
+    ctx.fillStyle = '#000000';
+    ctx.fillRect(fillX - 2, fillY - 2, fillW + 4, fillH + 4);
+    ctx.fillStyle = dadColor;
+    ctx.fillRect(fillX, fillY, dadW, fillH);
+    ctx.fillStyle = bfColor;
+    ctx.fillRect(fillX + dadW, fillY, bfW, fillH);
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.2)';
+    ctx.fillRect(fillX, fillY, fillW, Math.max(2, Math.round(fillH * 0.2)));
+  } else {
+    // 'overlay': Fills drawn behind translucent/hollow frame
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.55)';
+    ctx.fillRect(fillX, fillY, fillW, fillH);
+    ctx.fillStyle = dadColor;
+    ctx.fillRect(fillX, fillY, dadW, fillH);
+    ctx.fillStyle = bfColor;
+    ctx.fillRect(fillX + dadW, fillY, bfW, fillH);
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.18)';
+    ctx.fillRect(fillX, fillY, fillW, Math.max(2, Math.round(fillH * 0.2)));
+    ctx.drawImage(mainImg, imgX, imgY, dw, dh);
+  }
+
+  if (overlayImg && overlayImg.naturalWidth > 0 && overlayImg.naturalHeight > 0) {
+    ctx.drawImage(overlayImg, imgX, imgY, dw, dh);
+  }
+
+  ctx.imageSmoothingEnabled = prevSmoothing;
+  ctx.restore();
+  return { barX: fillX, barY: fillY, barW: fillW, barH: fillH };
 }
 
 function traceFnfArrowPath(ctx: CanvasRenderingContext2D, r: number): void {
@@ -1630,6 +2659,166 @@ export function drawHurtNoteShape(
   ctx.restore();
 }
 
+export function getNoteFrameReferenceDim(frame: SparrowFrame | null | undefined): number {
+  if (!frame) return 0;
+  const uprightW = frame.rotated ? frame.height : frame.width;
+  const uprightH = frame.rotated ? frame.width : frame.height;
+  return Math.max(frame.frameWidth || uprightW, frame.frameHeight || uprightH, uprightW, uprightH, 0);
+}
+
+interface CustomNoteFrameOpaqueBounds {
+  uMinX: number;
+  uMinY: number;
+  uMaxX: number;
+  uMaxY: number;
+  visualW: number;
+  visualH: number;
+}
+
+interface CustomNoteSheetMetrics {
+  refDim: number;
+  isPixelLikely: boolean;
+  measuredWithImage: boolean;
+  frameBounds: WeakMap<SparrowFrame, CustomNoteFrameOpaqueBounds>;
+}
+
+const noteSheetMetricsCache = new WeakMap<CustomNoteSheet, CustomNoteSheetMetrics>();
+let measureCanvas: HTMLCanvasElement | null = null;
+let measureCtx: CanvasRenderingContext2D | null = null;
+
+function measureFrameOpaqueBounds(
+  img: HTMLImageElement,
+  frame: SparrowFrame
+): CustomNoteFrameOpaqueBounds | null {
+  const fw = Math.max(1, Math.round(frame.width));
+  const fh = Math.max(1, Math.round(frame.height));
+  if (frame.x < 0 || frame.y < 0 || frame.x + fw > img.naturalWidth || frame.y + fh > img.naturalHeight) {
+    return null;
+  }
+  try {
+    if (!measureCanvas) {
+      measureCanvas = document.createElement('canvas');
+      measureCtx = measureCanvas.getContext('2d', { willReadFrequently: true });
+    }
+    if (!measureCtx) return null;
+    // Downsample huge frames during measurement so caching stays instantaneous even on 4K sheets
+    const maxSample = 192;
+    const sampleScale = Math.min(1, maxSample / Math.max(fw, fh));
+    const sw = Math.max(1, Math.round(fw * sampleScale));
+    const sh = Math.max(1, Math.round(fh * sampleScale));
+    measureCanvas.width = sw;
+    measureCanvas.height = sh;
+    measureCtx.clearRect(0, 0, sw, sh);
+    measureCtx.drawImage(img, frame.x, frame.y, fw, fh, 0, 0, sw, sh);
+    const data = measureCtx.getImageData(0, 0, sw, sh).data;
+
+    let minX = sw;
+    let minY = sh;
+    let maxX = -1;
+    let maxY = -1;
+    for (let y = 0; y < sh; y++) {
+      const rowOffset = y * sw * 4;
+      for (let x = 0; x < sw; x++) {
+        if (data[rowOffset + x * 4 + 3] > 28) {
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        }
+      }
+    }
+    if (maxX < minX || maxY < minY) return null;
+
+    const inv = 1 / sampleScale;
+    const sMinX = minX * inv;
+    const sMinY = minY * inv;
+    const sMaxX = (maxX + 1) * inv;
+    const sMaxY = (maxY + 1) * inv;
+
+    if (frame.rotated) {
+      // Sparrow rotated frames are stored 90° CCW in the atlas, so clockwise 90° maps (x, y) -> (fh - y, x)
+      const uMinX = fh - sMaxY;
+      const uMaxX = fh - sMinY;
+      const uMinY = sMinX;
+      const uMaxY = sMaxX;
+      const visualW = Math.max(4, uMaxX - uMinX);
+      const visualH = Math.max(4, uMaxY - uMinY);
+      return { uMinX, uMinY, uMaxX, uMaxY, visualW, visualH };
+    }
+    const visualW = Math.max(4, sMaxX - sMinX);
+    const visualH = Math.max(4, sMaxY - sMinY);
+    return { uMinX: sMinX, uMinY: sMinY, uMaxX: sMaxX, uMaxY: sMaxY, visualW, visualH };
+  } catch {
+    return null;
+  }
+}
+
+function inspectCustomNoteSheet(sheet: CustomNoteSheet): CustomNoteSheetMetrics {
+  const img = getCachedImage(sheet.imageUrl);
+  const cached = noteSheetMetricsCache.get(sheet);
+  if (cached && (cached.measuredWithImage || !img)) {
+    return cached;
+  }
+
+  const candidateFrames: SparrowFrame[] = [];
+  for (let i = 0; i < 4; i++) {
+    const f = sheet.notes[i];
+    if (f) candidateFrames.push(f);
+  }
+  if (candidateFrames.length === 0) {
+    for (let i = 0; i < 4; i++) {
+      const f = sheet.receptors[i];
+      if (f) candidateFrames.push(f);
+    }
+  }
+
+  const frameBounds = new WeakMap<SparrowFrame, CustomNoteFrameOpaqueBounds>();
+  const dims: number[] = [];
+  const rawUprightDims: number[] = [];
+
+  for (const frame of candidateFrames) {
+    const uprightW = frame.rotated ? frame.height : frame.width;
+    const uprightH = frame.rotated ? frame.width : frame.height;
+    rawUprightDims.push(Math.max(uprightW, uprightH));
+
+    let bounds: CustomNoteFrameOpaqueBounds | null = null;
+    if (img) {
+      bounds = measureFrameOpaqueBounds(img, frame);
+      if (bounds) frameBounds.set(frame, bounds);
+    }
+    const visualMax = bounds
+      ? Math.max(bounds.visualW, bounds.visualH)
+      : Math.max(uprightW, uprightH);
+    if (visualMax > 0) dims.push(visualMax);
+  }
+
+  let refDim = 0;
+  if (dims.length > 0) {
+    // Use the max visual arrow dimension across the 4 lanes so every lane scales identically and stays inside its slot
+    refDim = Math.max(...dims);
+  } else {
+    const fallbackFrame = sheet.notes.find(Boolean) || sheet.receptors.find(Boolean);
+    refDim = getNoteFrameReferenceDim(fallbackFrame);
+  }
+
+  const maxRawUpright = rawUprightDims.length > 0 ? Math.max(...rawUprightDims) : refDim;
+  const isPixelLikely = maxRawUpright > 0 && maxRawUpright <= 36;
+
+  const metrics: CustomNoteSheetMetrics = {
+    refDim: Math.max(1, refDim),
+    isPixelLikely,
+    measuredWithImage: Boolean(img),
+    frameBounds,
+  };
+  noteSheetMetricsCache.set(sheet, metrics);
+  return metrics;
+}
+
+export function getCustomNoteSheetRefDim(sheet: CustomNoteSheet | null | undefined): number {
+  if (!sheet) return 0;
+  return inspectCustomNoteSheet(sheet).refDim;
+}
+
 export function drawCustomNoteFrame(
   ctx: CanvasRenderingContext2D,
   sheet: CustomNoteSheet,
@@ -1638,25 +2827,48 @@ export function drawCustomNoteFrame(
   y: number,
   size: number,
   alpha: number = 1,
-  extraAngleDeg: number = 0
+  extraAngleDeg: number = 0,
+  referenceDim?: number
 ): boolean {
   if (!frame) return false;
   const img = getCachedImage(sheet.imageUrl);
   if (!img) return false;
 
+  const metrics = inspectCustomNoteSheet(sheet);
   ctx.save();
   ctx.globalAlpha = alpha;
+  if (metrics.isPixelLikely) {
+    ctx.imageSmoothingEnabled = false;
+  }
   ctx.translate(x, y);
   if (extraAngleDeg !== 0) {
     ctx.rotate((extraAngleDeg * Math.PI) / 180);
   }
+
   const uprightW = frame.rotated ? frame.height : frame.width;
   const uprightH = frame.rotated ? frame.width : frame.height;
-  const maxDim = Math.max(uprightW, uprightH, 1);
-  const scale = size / maxDim;
+  const boxW = frame.frameWidth || uprightW;
+  const boxH = frame.frameHeight || uprightH;
+  const maxDim = referenceDim && referenceDim > 0 ? referenceDim : metrics.refDim;
+  const scale = (size * 0.96) / Math.max(1, maxDim);
   const drawW = uprightW * scale;
   const drawH = uprightH * scale;
+
+  let ox = (-boxW / 2 - (frame.frameX || 0)) * scale;
+  let oy = (-boxH / 2 - (frame.frameY || 0)) * scale;
+
+  // If a note sprite carries excessive asymmetric transparent padding inside its frame, center on its opaque pixels
+  const bounds = metrics.frameBounds.get(frame);
+  if (bounds) {
+    const opaqueCx = ox + ((bounds.uMinX + bounds.uMaxX) * 0.5) * scale;
+    const opaqueCy = oy + ((bounds.uMinY + bounds.uMaxY) * 0.5) * scale;
+    const shiftThreshold = size * 0.14;
+    if (Math.abs(opaqueCx) > shiftThreshold) ox -= opaqueCx;
+    if (Math.abs(opaqueCy) > shiftThreshold) oy -= opaqueCy;
+  }
+
   if (frame.rotated) {
+    ctx.translate(ox + drawW, oy);
     ctx.rotate(Math.PI / 2);
     ctx.drawImage(
       img,
@@ -1664,8 +2876,8 @@ export function drawCustomNoteFrame(
       frame.y,
       frame.width,
       frame.height,
-      -drawH / 2,
-      -drawW / 2,
+      0,
+      0,
       drawH,
       drawW
     );
@@ -1676,8 +2888,8 @@ export function drawCustomNoteFrame(
       frame.y,
       frame.width,
       frame.height,
-      -drawW / 2,
-      -drawH / 2,
+      ox,
+      oy,
       drawW,
       drawH
     );
@@ -1906,5 +3118,145 @@ export function drawCustomTypeNoteShape(
 
   ctx.restore();
 }
+
+const splashBoundsCache = new WeakMap<SparrowFrame[], number>();
+
+function getSplashSequenceMaxDim(frames: SparrowFrame[]): number {
+  const cached = splashBoundsCache.get(frames);
+  if (cached) return cached;
+  let maxDim = 1;
+  for (let i = 0; i < frames.length; i++) {
+    const f = frames[i];
+    const uw = f.rotated ? f.height : f.width;
+    const uh = f.rotated ? f.width : f.height;
+    const fw = f.frameWidth || uw;
+    const fh = f.frameHeight || uh;
+    if (fw > maxDim) maxDim = fw;
+    if (fh > maxDim) maxDim = fh;
+    if (uw > maxDim) maxDim = uw;
+    if (uh > maxDim) maxDim = uh;
+  }
+  splashBoundsCache.set(frames, maxDim);
+  return maxDim;
+}
+
+export function drawNoteSplashFrame(
+  ctx: CanvasRenderingContext2D,
+  sheet: CustomNoteSplashSheet,
+  poseIdx: number,
+  progress: number,
+  x: number,
+  y: number,
+  noteSize: number,
+  alpha: number = 0.85
+): boolean {
+  const frames = sheet.lanes[poseIdx % 4]?.length ? sheet.lanes[poseIdx % 4] : sheet.fallback;
+  if (!frames || frames.length === 0) return false;
+  const img = getCachedImage(sheet.imageUrl);
+  if (!img) return false;
+
+  const idx = Math.min(frames.length - 1, Math.max(0, Math.floor(progress * frames.length)));
+  const frame = frames[idx];
+  if (!frame) return false;
+
+  const seqMaxDim = getSplashSequenceMaxDim(frames);
+  const targetDim = noteSize * 2.55;
+  const scale = targetDim / seqMaxDim;
+
+  const uprightW = frame.rotated ? frame.height : frame.width;
+  const uprightH = frame.rotated ? frame.width : frame.height;
+  const boxW = frame.frameWidth || uprightW;
+  const boxH = frame.frameHeight || uprightH;
+  const drawW = uprightW * scale;
+  const drawH = uprightH * scale;
+  const ox = (-boxW / 2 - (frame.frameX || 0)) * scale;
+  const oy = (-boxH / 2 - (frame.frameY || 0)) * scale;
+
+  ctx.save();
+  ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
+  ctx.translate(x, y);
+  if (frame.rotated) {
+    ctx.translate(ox + drawW, oy);
+    ctx.rotate(Math.PI / 2);
+    ctx.drawImage(
+      img,
+      frame.x,
+      frame.y,
+      frame.width,
+      frame.height,
+      0,
+      0,
+      drawH,
+      drawW
+    );
+  } else {
+    ctx.drawImage(
+      img,
+      frame.x,
+      frame.y,
+      frame.width,
+      frame.height,
+      ox,
+      oy,
+      drawW,
+      drawH
+    );
+  }
+  ctx.restore();
+  return true;
+}
+
+export function drawSustainHoldCover(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  size: number,
+  color: string,
+  holdTimeSec: number,
+  beatBounce: number,
+  alpha: number,
+  isVSlice: boolean
+): void {
+  if (alpha <= 0.02) return;
+  const pulse = 0.5 + 0.5 * Math.sin(holdTimeSec * 28);
+  const r = size * (0.48 + beatBounce * 0.08 + pulse * 0.06);
+
+  ctx.save();
+  ctx.translate(x, y);
+
+  if (isVSlice) {
+    ctx.strokeStyle = '#FFFFFF';
+    ctx.fillStyle = `${color}44`;
+    ctx.globalAlpha = alpha * 0.92;
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.arc(0, 0, r * 1.15, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+  }
+
+  // Crisp glowing energy core + 4 orbiting/flickering star sparks
+  ctx.globalAlpha = alpha * (0.38 + pulse * 0.28);
+  ctx.strokeStyle = color;
+  ctx.lineWidth = Math.max(2.5, size * 0.06);
+  ctx.beginPath();
+  ctx.arc(0, 0, r, 0, Math.PI * 2);
+  ctx.stroke();
+
+  ctx.globalAlpha = alpha * 0.85;
+  ctx.fillStyle = '#FFFFFF';
+  for (let i = 0; i < 4; i++) {
+    const ang = holdTimeSec * 7.5 + (i * Math.PI) / 2;
+    const dist = r * (0.72 + ((i % 2) * 0.22));
+    const sx = Math.cos(ang) * dist;
+    const sy = Math.sin(ang) * dist;
+    const sr = Math.max(2.2, size * (0.048 + 0.02 * Math.sin(holdTimeSec * 22 + i)));
+    ctx.beginPath();
+    ctx.arc(sx, sy, sr, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
 
 

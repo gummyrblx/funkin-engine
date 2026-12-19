@@ -6,6 +6,7 @@ import {
   ModchartModifierType,
   ModchartTween,
 } from './types';
+import { createEmptyPostFx, ModchartPostFxState } from './modchartFx';
 
 export interface LaneModState {
   offsetX: number;
@@ -26,11 +27,16 @@ export interface ModchartFrameState {
   camZoomMult: number;
   screenAngleDeg: number;
   screenZoom: number;
+  screenScaleX: number;
+  screenScaleY: number;
+  screenShearX: number;
+  screenShearY: number;
   screenX: number;
   screenY: number;
   shakeX: number;
   shakeY: number;
   hasNotePathFx: boolean;
+  postFx: ModchartPostFxState;
 }
 
 export interface NotePathOffset {
@@ -41,6 +47,13 @@ export interface NotePathOffset {
   angleDeg: number;
 }
 
+function smoothEnvelope(songTimeMs: number, startMs: number, endMs: number, fadeMs: number = 220): number {
+  const edgeIn = Math.min(1, Math.max(0, (songTimeMs - startMs) / fadeMs));
+  const edgeOut = Math.min(1, Math.max(0, (endMs - songTimeMs) / fadeMs));
+  const raw = Math.min(edgeIn, edgeOut);
+  return raw * raw * (3 - 2 * raw);
+}
+
 export function isNotePathModifier(type: ModchartModifierType): boolean {
   return (
     type === 'noteSnake' ||
@@ -49,7 +62,15 @@ export function isNotePathModifier(type: ModchartModifierType): boolean {
     type === 'noteBoomerang' ||
     type === 'noteTornado' ||
     type === 'noteFlipScale' ||
-    type === 'stealth'
+    type === 'stealth' ||
+    type === 'noteWaveY' ||
+    type === 'noteElastic' ||
+    type === 'noteSplitSide' ||
+    type === 'noteSpinIn' ||
+    type === 'noteBounceIn' ||
+    type === 'noteBlurFade' ||
+    type === 'noteRainbowTint' ||
+    type === 'noteZoomPulse'
   );
 }
 
@@ -171,6 +192,172 @@ const VALID_MODIFIER_MAP: Record<string, ModchartModifierType> = {
   hidden: 'stealth',
   dark: 'stealth',
   fade: 'stealth',
+  // New Screen & Camera Transform FX aliases
+  screenshearx: 'screenShearX',
+  shearx: 'screenShearX',
+  skewx: 'screenShearX',
+  screensheary: 'screenShearY',
+  sheary: 'screenShearY',
+  skewy: 'screenShearY',
+  screenmirrorx: 'screenMirrorX',
+  mirrorx: 'screenMirrorX',
+  flipx: 'screenMirrorX',
+  screenmirrory: 'screenMirrorY',
+  mirrory: 'screenMirrorY',
+  flipy: 'screenMirrorY',
+  screenbreath: 'screenBreath',
+  breath: 'screenBreath',
+  breathe: 'screenBreath',
+  screendriftx: 'screenDriftX',
+  driftx: 'screenDriftX',
+  screendrifty: 'screenDriftY',
+  drifty: 'screenDriftY',
+  screenquake: 'screenQuake',
+  quake: 'screenQuake',
+  earthquake: 'screenQuake',
+  screensquash: 'screenSquash',
+  squash: 'screenSquash',
+  squashstretch: 'screenSquash',
+  screenwarpzoom: 'screenWarpZoom',
+  warpzoom: 'screenWarpZoom',
+  warp: 'screenWarpZoom',
+  // New Post-FX aliases
+  chromaticsplit: 'chromaticSplit',
+  chromatic: 'chromaticSplit',
+  chroma: 'chromaticSplit',
+  rgb: 'chromaticSplit',
+  rgbsplit: 'chromaticSplit',
+  aberration: 'chromaticSplit',
+  glitchslices: 'glitchSlices',
+  glitch: 'glitchSlices',
+  corrupt: 'glitchSlices',
+  vhstrack: 'vhsTrack',
+  vhs: 'vhsTrack',
+  tracking: 'vhsTrack',
+  crtscanlines: 'crtScanlines',
+  crt: 'crtScanlines',
+  scanlines: 'crtScanlines',
+  pixelate: 'pixelate',
+  pixel: 'pixelate',
+  mosaic: 'pixelate',
+  afterimage: 'afterimage',
+  echo: 'afterimage',
+  trail: 'afterimage',
+  ghost: 'afterimage',
+  invertcolors: 'invertColors',
+  invertcolor: 'invertColors',
+  negative: 'invertColors',
+  huecycle: 'hueCycle',
+  hue: 'hueCycle',
+  rainbow: 'hueCycle',
+  grayscale: 'grayscale',
+  greyscale: 'grayscale',
+  noir: 'grayscale',
+  desaturate: 'grayscale',
+  sepiafilm: 'sepiaFilm',
+  sepia: 'sepiaFilm',
+  vintage: 'sepiaFilm',
+  duotoneneon: 'duotoneNeon',
+  duotone: 'duotoneNeon',
+  cyberpunk: 'duotoneNeon',
+  bloomglow: 'bloomGlow',
+  bloom: 'bloomGlow',
+  glow: 'bloomGlow',
+  radialblur: 'radialBlur',
+  zoomblur: 'radialBlur',
+  motionblur: 'radialBlur',
+  vignettepulse: 'vignettePulse',
+  vignette: 'vignettePulse',
+  cinemabars: 'cinemaBars',
+  blackbars: 'cinemaBars',
+  black_bars: 'cinemaBars',
+  bars: 'cinemaBars',
+  widescreen: 'cinemaBars',
+  letterbox: 'cinemaBars',
+  cinema: 'cinemaBars',
+  flashbeat: 'flashBeat',
+  strobe: 'flashBeat',
+  flash: 'flashBeat',
+  colortintshift: 'colorTintShift',
+  tint: 'colorTintShift',
+  prism: 'colorTintShift',
+  contrastpunch: 'contrastPunch',
+  contrast: 'contrastPunch',
+  staticnoise: 'staticNoise',
+  static: 'staticNoise',
+  noise: 'staticNoise',
+  snow: 'staticNoise',
+  speedlines: 'speedLines',
+  anime: 'speedLines',
+  spotlightbeam: 'spotlightBeam',
+  spotlight: 'spotlightBeam',
+  spotlights: 'spotlightBeam',
+  mirrorsplit: 'mirrorSplit',
+  kaleido: 'mirrorSplit',
+  kaleidoscope: 'mirrorSplit',
+  // New Strumline Movement aliases
+  strumpendulum: 'strumPendulum',
+  pendulum: 'strumPendulum',
+  strumdiamond: 'strumDiamond',
+  diamond: 'strumDiamond',
+  strumfigure8: 'strumFigure8',
+  figure8: 'strumFigure8',
+  infinity: 'strumFigure8',
+  strumpulsealpha: 'strumPulseAlpha',
+  pulsealpha: 'strumPulseAlpha',
+  strumwaveskew: 'strumWaveSkew',
+  waveskew: 'strumWaveSkew',
+  strumscatter: 'strumScatter',
+  scatter: 'strumScatter',
+  explode: 'strumScatter',
+  // New Note Path aliases
+  notewavey: 'noteWaveY',
+  wavey2: 'noteWaveY',
+  noteelastic: 'noteElastic',
+  elastic: 'noteElastic',
+  rubberband: 'noteElastic',
+  notesplitside: 'noteSplitSide',
+  splitside: 'noteSplitSide',
+  notespinin: 'noteSpinIn',
+  spinin: 'noteSpinIn',
+  notebouncein: 'noteBounceIn',
+  bouncein: 'noteBounceIn',
+  noteblurfade: 'noteBlurFade',
+  shimmer: 'noteBlurFade',
+  flicker: 'noteBlurFade',
+  // New HUD aliases
+  hudshake: 'hudShake',
+  hudbreath: 'hudBreath',
+  // Extended FX Pack (+16 -> 90 total)
+  rgbwave: 'rgbWave',
+  heatshimmer: 'heatShimmer',
+  mirage: 'heatShimmer',
+  kaleidoquad: 'kaleidoQuad',
+  quadmirror: 'kaleidoQuad',
+  ripplepulse: 'ripplePulse',
+  shockwave: 'ripplePulse',
+  ripple: 'ripplePulse',
+  zoomtunnel: 'zoomTunnel',
+  tunnel: 'zoomTunnel',
+  fisheyeglow: 'fisheyeGlow',
+  fisheye: 'fisheyeGlow',
+  colorinversionpulse: 'colorInversionPulse',
+  bandinvert: 'colorInversionPulse',
+  halftonedots: 'halftoneDots',
+  halftone: 'halftoneDots',
+  matrixrain: 'matrixRain',
+  matrix: 'matrixRain',
+  thunderflash: 'thunderFlash',
+  lightning: 'thunderFlash',
+  thunder: 'thunderFlash',
+  screenorbit: 'screenOrbit',
+  screenSway: 'screenSway',
+  screensway: 'screenSway',
+  screenbouncey: 'screenBounceY',
+  screenbounce: 'screenBounceY',
+  strumspiral: 'strumSpiral',
+  noterainbowtint: 'noteRainbowTint',
+  notezoompulse: 'noteZoomPulse',
 };
 
 export function resolveModifierType(raw?: string): ModchartModifierType | null {
@@ -221,6 +408,64 @@ function scaleModifierIntensity(type: ModchartModifierType, rawVal: number): num
   }
   if (type === 'hudWobble' || type === 'camRotate' || type === 'screenRotate') {
     if (Math.abs(rawVal) > 0 && Math.abs(rawVal) <= 2) return rawVal * 10;
+    return rawVal;
+  }
+  if (
+    type === 'glitchSlices' ||
+    type === 'vhsTrack' ||
+    type === 'crtScanlines' ||
+    type === 'afterimage' ||
+    type === 'invertColors' ||
+    type === 'grayscale' ||
+    type === 'sepiaFilm' ||
+    type === 'duotoneNeon' ||
+    type === 'bloomGlow' ||
+    type === 'radialBlur' ||
+    type === 'vignettePulse' ||
+    type === 'cinemaBars' ||
+    type === 'flashBeat' ||
+    type === 'colorTintShift' ||
+    type === 'contrastPunch' ||
+    type === 'staticNoise' ||
+    type === 'speedLines' ||
+    type === 'spotlightBeam' ||
+    type === 'mirrorSplit' ||
+    type === 'screenMirrorX' ||
+    type === 'screenMirrorY' ||
+    type === 'strumPulseAlpha' ||
+    type === 'noteBlurFade' ||
+    type === 'rgbWave' ||
+    type === 'heatShimmer' ||
+    type === 'kaleidoQuad' ||
+    type === 'ripplePulse' ||
+    type === 'zoomTunnel' ||
+    type === 'fisheyeGlow' ||
+    type === 'colorInversionPulse' ||
+    type === 'halftoneDots' ||
+    type === 'matrixRain' ||
+    type === 'thunderFlash' ||
+    type === 'noteRainbowTint'
+  ) {
+    if (Math.abs(rawVal) > 1 && Math.abs(rawVal) <= 100) return rawVal / 100;
+    return Math.max(0, Math.min(1, Math.abs(rawVal)));
+  }
+  if (type === 'chromaticSplit' || type === 'pixelate') {
+    return Math.max(1, Math.min(32, Math.abs(rawVal)));
+  }
+  if (
+    type === 'screenDriftX' ||
+    type === 'screenDriftY' ||
+    type === 'strumPendulum' ||
+    type === 'strumDiamond' ||
+    type === 'strumFigure8' ||
+    type === 'strumWaveSkew' ||
+    type === 'strumScatter' ||
+    type === 'noteWaveY' ||
+    type === 'noteElastic' ||
+    type === 'noteSplitSide' ||
+    type === 'noteBounceIn'
+  ) {
+    if (Math.abs(rawVal) > 0 && Math.abs(rawVal) <= 4) return rawVal * 32;
     return rawVal;
   }
   return rawVal;
@@ -1245,7 +1490,8 @@ export function evaluateNotePathOffset(
   bpm: number,
   laneIdx: number,
   keyCount: number,
-  out: NotePathOffset
+  out: NotePathOffset,
+  beatFloatOverride?: number
 ): void {
   out.offsetX = 0;
   out.offsetY = 0;
@@ -1258,7 +1504,10 @@ export function evaluateNotePathOffset(
   const kc = Math.max(4, Math.min(9, Math.round(keyCount || 4)));
   const isPlayer = laneIdx >= kc;
   const laneNum = laneIdx % kc;
-  const beatFloat = songTimeMs / ((60 / Math.max(40, bpm || 120)) * 1000);
+  const beatFloat =
+    beatFloatOverride !== undefined
+      ? beatFloatOverride
+      : songTimeMs / ((60 / Math.max(40, bpm || 120)) * 1000);
   const absDiff = Math.abs(timeDiffMs);
   const conv = Math.min(1, absDiff / 75);
   const distNorm = Math.max(0, Math.min(1, timeDiffMs / 850));
@@ -1271,9 +1520,7 @@ export function evaluateNotePathOffset(
 
     if (!isNotePathModifier(eff.type)) continue;
 
-    const edgeIn = Math.min(1, Math.max(0, (songTimeMs - eff.startTimeMs) / 180));
-    const edgeOut = Math.min(1, Math.max(0, (eff.endTimeMs - songTimeMs) / 180));
-    const env = Math.min(edgeIn, edgeOut);
+    const env = smoothEnvelope(songTimeMs, eff.startTimeMs, eff.endTimeMs, 220);
     const amp = eff.intensity * env;
     const speed = eff.speed || 1;
     const t = beatFloat * speed;
@@ -1281,7 +1528,8 @@ export function evaluateNotePathOffset(
     switch (eff.type) {
       case 'noteSnake':
         out.offsetX +=
-          Math.sin(timeDiffMs * 0.011 * speed + t * Math.PI + laneNum * 0.7) * amp * conv;
+          Math.sin(timeDiffMs * 0.011 * speed + t * Math.PI + laneNum * 0.72) * amp * conv;
+        out.angleDeg += Math.cos(timeDiffMs * 0.011 * speed + t * Math.PI + laneNum * 0.72) * Math.min(22, Math.abs(amp) * 0.35) * conv;
         break;
       case 'noteZigzag': {
         const rawPh = ((timeDiffMs * 0.0028 * speed + t * 0.5 + laneNum * 0.25) % 1 + 1) % 1;
@@ -1292,8 +1540,8 @@ export function evaluateNotePathOffset(
       case 'noteSpiral': {
         const ph = timeDiffMs * 0.01 * speed + t * Math.PI + laneNum * 0.85;
         out.offsetX += Math.cos(ph) * amp * conv;
-        out.scaleMult *= Math.max(0.45, 1 + Math.sin(ph) * 0.34 * conv);
-        out.alphaMult *= Math.max(0.35, 0.82 + Math.sin(ph) * 0.18);
+        out.scaleMult *= Math.max(0.45, 1 + Math.sin(ph) * 0.36 * conv);
+        out.alphaMult *= Math.max(0.38, 0.84 + Math.sin(ph) * 0.16);
         break;
       }
       case 'noteBoomerang': {
@@ -1314,7 +1562,7 @@ export function evaluateNotePathOffset(
         const fl = timeDiffMs * 0.009 * speed + t * Math.PI + laneNum * 0.65;
         out.scaleMult *= Math.max(
           0.35,
-          0.74 + Math.cos(fl) * Math.min(0.55, Math.abs(amp) * 0.015) * conv
+          0.76 + Math.cos(fl) * Math.min(0.55, Math.abs(amp) * 0.016) * conv
         );
         break;
       }
@@ -1322,6 +1570,49 @@ export function evaluateNotePathOffset(
         const stealthMix = Math.max(0, Math.min(1, Math.abs(amp)));
         const hideCurve = Math.sin(Math.max(0, Math.min(1, distNorm * 1.15)) * Math.PI);
         out.alphaMult *= Math.max(0.03, 1 - stealthMix * hideCurve);
+        break;
+      }
+      case 'noteWaveY': {
+        const wy = Math.sin(timeDiffMs * 0.012 * speed + t * Math.PI * 1.2 + laneNum * 0.6) * amp * conv;
+        out.offsetY += wy;
+        break;
+      }
+      case 'noteElastic': {
+        const el = Math.pow(Math.max(0, distNorm), 1.4) * Math.sin(distNorm * Math.PI * 2.5 * speed);
+        out.offsetY += el * amp * 1.8 * conv;
+        out.scaleMult *= Math.max(0.55, 1 + el * 0.25 * conv);
+        break;
+      }
+      case 'noteSplitSide': {
+        const dir = laneNum < kc / 2 ? -1 : 1;
+        out.offsetX += dir * Math.pow(distNorm, 1.35) * amp * 2.8 * conv;
+        break;
+      }
+      case 'noteSpinIn': {
+        out.angleDeg += distNorm * amp * 3.6 * speed * conv;
+        break;
+      }
+      case 'noteBounceIn': {
+        const hop = Math.abs(Math.sin(distNorm * Math.PI * 2 * speed));
+        out.offsetX += hop * amp * (laneNum % 2 === 0 ? 1 : -1) * 0.75 * conv;
+        out.scaleMult *= Math.max(0.65, 1 + hop * 0.18 * conv);
+        break;
+      }
+      case 'noteBlurFade': {
+        const mix = Math.max(0, Math.min(1, Math.abs(amp)));
+        const shimmer = 0.5 + 0.5 * Math.sin(songTimeMs * 0.024 * speed + laneNum * 1.7 + distNorm * 6);
+        out.alphaMult *= Math.max(0.18, 1 - mix * distNorm * 0.85 * (1 - shimmer * 0.65));
+        break;
+      }
+      case 'noteRainbowTint': {
+        const pulse = 0.5 + 0.5 * Math.sin(songTimeMs * 0.012 * speed + laneNum * 1.2 + distNorm * 5);
+        out.scaleMult *= 1 + pulse * 0.14 * Math.min(1, Math.abs(amp));
+        out.angleDeg += Math.sin(songTimeMs * 0.008 * speed + laneNum) * 14 * Math.min(1, Math.abs(amp));
+        break;
+      }
+      case 'noteZoomPulse': {
+        const beatPh = Math.max(0, 1 - (((songTimeMs * 0.002 * speed + distNorm * 1.5) % 1) * 2.2));
+        out.scaleMult *= Math.max(0.65, 1 + beatPh * (Math.abs(amp) * 0.012) * conv);
         break;
       }
     }
@@ -1337,7 +1628,8 @@ export function evaluateModchartFrame(
   modchart: ModchartData | undefined,
   songTimeMs: number,
   bpm: number,
-  keyCount: number = 4
+  keyCount: number = 4,
+  beatFloatOverride?: number
 ): ModchartFrameState {
   const kc = Math.max(4, Math.min(9, Math.round(keyCount || 4)));
   const totalLanes = kc * 2;
@@ -1362,11 +1654,16 @@ export function evaluateModchartFrame(
         camZoomMult: 1,
         screenAngleDeg: 0,
         screenZoom: 1,
+        screenScaleX: 1,
+        screenScaleY: 1,
+        screenShearX: 0,
+        screenShearY: 0,
         screenX: 0,
         screenY: 0,
         shakeX: 0,
         shakeY: 0,
         hasNotePathFx: false,
+        postFx: createEmptyPostFx(),
       };
       EMPTY_LANES_BY_KC.set(kc, empty);
     }
@@ -1393,13 +1690,21 @@ export function evaluateModchartFrame(
   let camZoomMult = 1;
   let screenAngleDeg = 0;
   let screenZoom = 1;
-  const screenX = 0;
-  const screenY = 0;
+  let screenScaleX = 1;
+  let screenScaleY = 1;
+  let screenShearX = 0;
+  let screenShearY = 0;
+  let screenX = 0;
+  let screenY = 0;
   let shakeX = 0;
   let shakeY = 0;
   let hasNotePathFx = false;
+  const postFx = createEmptyPostFx();
 
-  const beatFloat = songTimeMs / ((60 / Math.max(40, bpm || 120)) * 1000);
+  const beatFloat =
+    beatFloatOverride !== undefined
+      ? beatFloatOverride
+      : songTimeMs / ((60 / Math.max(40, bpm || 120)) * 1000);
 
   // 1. Evaluate continuous modifier windows
   for (let i = 0; i < modchart.effects.length; i++) {
@@ -1411,51 +1716,252 @@ export function evaluateModchartFrame(
       continue;
     }
 
-    // Smooth fade-in/out over 180ms at edges
-    const edgeIn = Math.min(1, Math.max(0, (songTimeMs - eff.startTimeMs) / 180));
-    const edgeOut = Math.min(1, Math.max(0, (eff.endTimeMs - songTimeMs) / 180));
-    const env = Math.min(edgeIn, edgeOut);
+    // Smooth S-curve fade-in/out over 220ms at edges
+    const env = smoothEnvelope(songTimeMs, eff.startTimeMs, eff.endTimeMs, 220);
     const amp = eff.intensity * env;
-    const t = beatFloat * (eff.speed || 1);
+    const speed = eff.speed || 1;
+    const t = beatFloat * speed;
+    const beatFrac = ((t % 1) + 1) % 1;
+    const beatKick = Math.pow(Math.max(0, 1 - beatFrac * 2.1), 1.6);
 
+    // --- Screen & Camera Transforms ---
     if (eff.type === 'hudWobble') {
       hudAngleDeg += Math.sin(t * Math.PI) * amp;
       hudY += Math.cos(t * Math.PI * 2) * amp * 1.4;
       continue;
     }
-
     if (eff.type === 'hudDrift') {
       hudX += Math.sin(t * Math.PI) * amp;
-      hudY += Math.sin(t * Math.PI * 2) * amp * 0.48;
+      hudY += Math.sin(t * Math.PI * 2) * amp * 0.5;
       continue;
     }
-
+    if (eff.type === 'hudShake') {
+      hudX += Math.sin(songTimeMs * 0.095 * speed) * amp;
+      hudY += Math.cos(songTimeMs * 0.125 * speed) * amp * 0.8;
+      hudAngleDeg += Math.sin(songTimeMs * 0.07 * speed) * amp * 0.18;
+      continue;
+    }
+    if (eff.type === 'hudBreath') {
+      hudZoom *= Math.max(0.45, 1 + Math.sin(t * Math.PI) * (amp * 0.008));
+      hudAngleDeg += Math.sin(t * Math.PI * 0.5) * (amp * 0.25);
+      continue;
+    }
     if (eff.type === 'screenRotate') {
       screenAngleDeg += Math.sin(t * Math.PI) * amp;
       continue;
     }
-
     if (eff.type === 'screenRoll') {
-      // Smooth continuous rotation scaled by envelope at window edges
       screenAngleDeg += (t * amp) * env;
       continue;
     }
-
     if (eff.type === 'screenZoomPulse') {
-      const frac = ((t % 1) + 1) % 1;
-      const kick = Math.max(0, 1 - frac * 2.4);
-      screenZoom *= Math.max(0.4, 1 + kick * (amp * 0.012));
+      screenZoom *= Math.max(0.45, 1 + beatKick * (amp * 0.015));
       continue;
     }
-
+    if (eff.type === 'screenShearX') {
+      screenShearX += Math.sin(t * Math.PI) * (amp * 0.012);
+      continue;
+    }
+    if (eff.type === 'screenShearY') {
+      screenShearY += Math.cos(t * Math.PI) * (amp * 0.012);
+      continue;
+    }
+    if (eff.type === 'screenMirrorX') {
+      const flipPhase = Math.sin(t * Math.PI);
+      const scaleTarget = flipPhase < 0 ? -1 : 1;
+      screenScaleX *= 1 + (scaleTarget - 1) * Math.max(0, Math.min(1, amp));
+      continue;
+    }
+    if (eff.type === 'screenMirrorY') {
+      const flipPhase = Math.sin(t * Math.PI);
+      const scaleTarget = flipPhase < 0 ? -1 : 1;
+      screenScaleY *= 1 + (scaleTarget - 1) * Math.max(0, Math.min(1, amp));
+      continue;
+    }
+    if (eff.type === 'screenBreath') {
+      screenZoom *= Math.max(0.55, 1 + Math.sin(t * Math.PI) * (amp * 0.011));
+      screenY += Math.cos(t * Math.PI) * (amp * 0.75);
+      continue;
+    }
+    if (eff.type === 'screenDriftX') {
+      screenX += Math.sin(t * Math.PI) * amp;
+      continue;
+    }
+    if (eff.type === 'screenDriftY') {
+      screenY += Math.sin(t * Math.PI) * amp;
+      continue;
+    }
+    if (eff.type === 'screenQuake') {
+      const imp = 0.25 + beatKick * 0.9;
+      shakeX += Math.sin(songTimeMs * 0.14 * speed) * amp * imp * 1.4;
+      shakeY += Math.cos(songTimeMs * 0.17 * speed) * amp * imp * 1.1;
+      screenAngleDeg += Math.sin(songTimeMs * 0.09 * speed) * amp * imp * 0.22;
+      continue;
+    }
+    if (eff.type === 'screenOrbit') {
+      screenX += Math.cos(t * Math.PI) * amp;
+      screenY += Math.sin(t * Math.PI) * amp * 0.65;
+      continue;
+    }
+    if (eff.type === 'screenSway') {
+      screenAngleDeg += Math.sin(t * Math.PI * 0.7) * (amp * 0.45);
+      screenX += Math.sin(t * Math.PI * 0.7) * (amp * 1.8);
+      continue;
+    }
+    if (eff.type === 'screenBounceY') {
+      screenY += -Math.abs(Math.sin(t * Math.PI)) * amp * (0.4 + beatKick * 0.8);
+      continue;
+    }
+    if (eff.type === 'screenSquash') {
+      const sq = beatKick * (amp * 0.012);
+      screenScaleX *= Math.max(0.5, 1 + sq * 1.15);
+      screenScaleY *= Math.max(0.5, 1 - sq * 0.78);
+      continue;
+    }
+    if (eff.type === 'screenWarpZoom') {
+      const wv = Math.sin(t * Math.PI) * (amp * 0.02);
+      screenZoom *= Math.max(0.42, Math.min(2.2, 1 + wv));
+      continue;
+    }
     if (eff.type === 'camRotate') {
       camAngleDeg += Math.sin(t * Math.PI) * amp;
       continue;
     }
-
     if (eff.type === 'camShake') {
-      shakeX += Math.sin(songTimeMs * 0.08) * amp;
-      shakeY += Math.cos(songTimeMs * 0.11) * amp;
+      shakeX += Math.sin(songTimeMs * 0.09 * speed) * amp;
+      shakeY += Math.cos(songTimeMs * 0.12 * speed) * amp;
+      continue;
+    }
+
+    // --- Full-Screen Post-Processing & Visual FX ---
+    if (eff.type === 'chromaticSplit') {
+      postFx.chromaticSplit += amp * (0.65 + beatKick * 0.85);
+      continue;
+    }
+    if (eff.type === 'glitchSlices') {
+      postFx.glitchSlices = Math.max(postFx.glitchSlices, Math.min(1, amp * (0.7 + beatKick * 0.55)));
+      continue;
+    }
+    if (eff.type === 'vhsTrack') {
+      postFx.vhsTrack = Math.max(postFx.vhsTrack, Math.min(1, amp));
+      continue;
+    }
+    if (eff.type === 'crtScanlines') {
+      postFx.crtScanlines = Math.max(postFx.crtScanlines, Math.min(1, amp));
+      continue;
+    }
+    if (eff.type === 'pixelate') {
+      postFx.pixelate = Math.max(postFx.pixelate, 1 + amp * (0.75 + beatKick * 0.45));
+      continue;
+    }
+    if (eff.type === 'afterimage') {
+      postFx.afterimage = Math.max(postFx.afterimage, Math.min(0.92, amp));
+      continue;
+    }
+    if (eff.type === 'invertColors') {
+      const pulseMix = beatKick > 0.2 ? amp * Math.min(1, beatKick * 1.4) : amp * 0.45;
+      postFx.invertColors = Math.max(postFx.invertColors, Math.min(1, pulseMix));
+      continue;
+    }
+    if (eff.type === 'hueCycle') {
+      postFx.hueCycleDeg += (t * amp * 12) % 360;
+      continue;
+    }
+    if (eff.type === 'grayscale') {
+      postFx.grayscale = Math.max(postFx.grayscale, Math.min(1, amp));
+      continue;
+    }
+    if (eff.type === 'sepiaFilm') {
+      postFx.sepiaFilm = Math.max(postFx.sepiaFilm, Math.min(1, amp));
+      continue;
+    }
+    if (eff.type === 'duotoneNeon') {
+      postFx.duotoneNeon = Math.max(postFx.duotoneNeon, Math.min(1, amp));
+      continue;
+    }
+    if (eff.type === 'bloomGlow') {
+      postFx.bloomGlow = Math.max(postFx.bloomGlow, Math.min(1, amp * (0.72 + beatKick * 0.45)));
+      continue;
+    }
+    if (eff.type === 'radialBlur') {
+      postFx.radialBlur = Math.max(postFx.radialBlur, Math.min(1, amp * (0.65 + beatKick * 0.55)));
+      continue;
+    }
+    if (eff.type === 'vignettePulse') {
+      postFx.vignettePulse = Math.max(postFx.vignettePulse, Math.min(1, amp * (0.65 + beatKick * 0.5)));
+      continue;
+    }
+    if (eff.type === 'cinemaBars') {
+      postFx.cinemaBars = Math.max(postFx.cinemaBars, Math.min(1, amp));
+      continue;
+    }
+    if (eff.type === 'flashBeat') {
+      postFx.flashBeat = Math.max(postFx.flashBeat, Math.min(1, beatKick * amp));
+      continue;
+    }
+    if (eff.type === 'colorTintShift') {
+      postFx.colorTintShift = Math.max(postFx.colorTintShift, Math.min(1, amp));
+      postFx.colorTintHue = (t * 60) % 360;
+      continue;
+    }
+    if (eff.type === 'contrastPunch') {
+      postFx.contrastPunch = Math.max(postFx.contrastPunch, Math.min(1.5, amp * (0.6 + beatKick * 0.8)));
+      continue;
+    }
+    if (eff.type === 'staticNoise') {
+      postFx.staticNoise = Math.max(postFx.staticNoise, Math.min(1, amp));
+      continue;
+    }
+    if (eff.type === 'speedLines') {
+      postFx.speedLines = Math.max(postFx.speedLines, Math.min(1, amp * (0.65 + beatKick * 0.55)));
+      continue;
+    }
+    if (eff.type === 'spotlightBeam') {
+      postFx.spotlightBeam = Math.max(postFx.spotlightBeam, Math.min(1, amp));
+      continue;
+    }
+    if (eff.type === 'mirrorSplit') {
+      postFx.mirrorSplit = Math.max(postFx.mirrorSplit, Math.min(1, amp));
+      continue;
+    }
+    if (eff.type === 'rgbWave') {
+      postFx.rgbWave = Math.max(postFx.rgbWave, Math.min(1, amp));
+      continue;
+    }
+    if (eff.type === 'heatShimmer') {
+      postFx.heatShimmer = Math.max(postFx.heatShimmer, Math.min(1, amp));
+      continue;
+    }
+    if (eff.type === 'kaleidoQuad') {
+      postFx.kaleidoQuad = Math.max(postFx.kaleidoQuad, Math.min(1, amp));
+      continue;
+    }
+    if (eff.type === 'ripplePulse') {
+      postFx.ripplePulse = Math.max(postFx.ripplePulse, Math.min(1, amp));
+      continue;
+    }
+    if (eff.type === 'zoomTunnel') {
+      postFx.zoomTunnel = Math.max(postFx.zoomTunnel, Math.min(1, amp));
+      continue;
+    }
+    if (eff.type === 'fisheyeGlow') {
+      postFx.fisheyeGlow = Math.max(postFx.fisheyeGlow, Math.min(1, amp));
+      continue;
+    }
+    if (eff.type === 'colorInversionPulse') {
+      postFx.colorInversionPulse = Math.max(postFx.colorInversionPulse, Math.min(1, amp));
+      continue;
+    }
+    if (eff.type === 'halftoneDots') {
+      postFx.halftoneDots = Math.max(postFx.halftoneDots, Math.min(1, amp));
+      continue;
+    }
+    if (eff.type === 'matrixRain') {
+      postFx.matrixRain = Math.max(postFx.matrixRain, Math.min(1, amp));
+      continue;
+    }
+    if (eff.type === 'thunderFlash') {
+      postFx.thunderFlash = Math.max(postFx.thunderFlash, Math.min(1, amp));
       continue;
     }
 
@@ -1474,7 +1980,7 @@ export function evaluateModchartFrame(
           break;
         case 'drunk':
           lanes[laneIdx].offsetX += Math.sin(t * Math.PI * 1.4 + laneNum * 1.2) * amp;
-          lanes[laneIdx].angleDeg += Math.sin(t * Math.PI * 1.4 + laneNum) * (amp * 0.4);
+          lanes[laneIdx].angleDeg += Math.sin(t * Math.PI * 1.4 + laneNum) * (amp * 0.42);
           break;
         case 'tipsy':
           lanes[laneIdx].offsetY += Math.sin(t * Math.PI * 1.8 + laneNum * 1.4) * amp;
@@ -1483,10 +1989,8 @@ export function evaluateModchartFrame(
           lanes[laneIdx].scale *= 1 + Math.sin(t * Math.PI * 2 + laneNum * 0.6) * (amp * 0.01);
           break;
         case 'beatBounce': {
-          const frac = ((t % 1) + 1) % 1;
-          const kick = Math.max(0, 1 - frac * 2.6);
-          lanes[laneIdx].offsetY += kick * (laneNum % 2 === 0 ? -amp : amp * 0.6);
-          lanes[laneIdx].scale *= 1 + kick * 0.16;
+          lanes[laneIdx].offsetY += beatKick * (laneNum % 2 === 0 ? -amp : amp * 0.65);
+          lanes[laneIdx].scale *= 1 + beatKick * 0.18;
           break;
         }
         case 'spin':
@@ -1512,7 +2016,7 @@ export function evaluateModchartFrame(
           const orbPhase = t * Math.PI + laneNum * 0.65;
           lanes[laneIdx].offsetX += Math.cos(orbPhase) * amp;
           lanes[laneIdx].offsetY += Math.sin(orbPhase) * amp * 0.65;
-          lanes[laneIdx].scale *= Math.max(0.55, 1 + Math.sin(orbPhase) * 0.09);
+          lanes[laneIdx].scale *= Math.max(0.55, 1 + Math.sin(orbPhase) * 0.11);
           break;
         }
         case 'strumSpread': {
@@ -1523,13 +2027,13 @@ export function evaluateModchartFrame(
         case 'strumCross': {
           const altDir = laneNum % 2 === 0 ? 1 : -1;
           lanes[laneIdx].offsetX += altDir * Math.sin(t * Math.PI) * amp;
-          lanes[laneIdx].offsetY += altDir * Math.cos(t * Math.PI) * (amp * 0.28);
+          lanes[laneIdx].offsetY += altDir * Math.cos(t * Math.PI) * (amp * 0.3);
           break;
         }
         case 'strumJump': {
           const jump = Math.abs(Math.sin(t * Math.PI));
           lanes[laneIdx].offsetY += -jump * amp;
-          lanes[laneIdx].scale *= Math.max(0.65, 1 + jump * 0.08);
+          lanes[laneIdx].scale *= Math.max(0.65, 1 + jump * 0.09);
           break;
         }
         case 'centerPlayer': {
@@ -1539,6 +2043,75 @@ export function evaluateModchartFrame(
           } else {
             lanes[laneIdx].alpha *= Math.max(0, 1 - mix * 0.92);
           }
+          break;
+        }
+        case 'strumPendulum': {
+          const ph = Math.sin(t * Math.PI);
+          lanes[laneIdx].offsetX += ph * amp;
+          lanes[laneIdx].offsetY += (1 - Math.cos(ph * 0.8)) * Math.abs(amp) * 0.8;
+          lanes[laneIdx].angleDeg += ph * 18;
+          break;
+        }
+        case 'strumSpiral': {
+          const ang = t * Math.PI * 2 + laneNum * (Math.PI / 2);
+          const rad = amp * (0.45 + 0.55 * Math.sin(t * Math.PI * 0.5));
+          lanes[laneIdx].offsetX += Math.cos(ang) * rad;
+          lanes[laneIdx].offsetY += Math.sin(ang) * rad * 0.72;
+          lanes[laneIdx].angleDeg += Math.sin(ang) * 16;
+          break;
+        }
+        case 'strumDiamond': {
+          const ph = ((t * 0.5 + laneNum * 0.12) % 1 + 1) % 1;
+          let dx = 0;
+          let dy = 0;
+          if (ph < 0.25) {
+            const p = ph * 4;
+            dx = p;
+            dy = p - 1;
+          } else if (ph < 0.5) {
+            const p = (ph - 0.25) * 4;
+            dx = 1 - p;
+            dy = p;
+          } else if (ph < 0.75) {
+            const p = (ph - 0.5) * 4;
+            dx = -p;
+            dy = 1 - p;
+          } else {
+            const p = (ph - 0.75) * 4;
+            dx = p - 1;
+            dy = -p;
+          }
+          lanes[laneIdx].offsetX += dx * amp;
+          lanes[laneIdx].offsetY += dy * amp * 0.62;
+          break;
+        }
+        case 'strumFigure8': {
+          const ph = t * Math.PI + laneNum * 0.45;
+          lanes[laneIdx].offsetX += Math.sin(ph) * amp;
+          lanes[laneIdx].offsetY += Math.sin(ph * 2) * amp * 0.42;
+          lanes[laneIdx].angleDeg += Math.cos(ph) * 8;
+          break;
+        }
+        case 'strumPulseAlpha': {
+          const mix = Math.max(0, Math.min(1, amp));
+          const wave = 0.5 + 0.5 * Math.sin(t * Math.PI * 2 + laneNum * 0.7);
+          lanes[laneIdx].alpha *= Math.max(0.18, 1 - mix * (1 - wave) * 0.78);
+          break;
+        }
+        case 'strumWaveSkew': {
+          const centerOffset = laneNum - (kc - 1) * 0.5;
+          const ph = t * Math.PI + laneNum * 0.55;
+          lanes[laneIdx].offsetX += centerOffset * Math.cos(ph) * (amp * 0.45);
+          lanes[laneIdx].offsetY += Math.sin(ph) * amp;
+          lanes[laneIdx].scale *= Math.max(0.58, 1 + Math.sin(ph) * 0.22);
+          break;
+        }
+        case 'strumScatter': {
+          const dirX = laneNum - (kc - 1) * 0.5;
+          const dirY = laneNum % 2 === 0 ? -1 : 1;
+          lanes[laneIdx].offsetX += dirX * beatKick * amp * 0.9;
+          lanes[laneIdx].offsetY += dirY * beatKick * amp * 0.75;
+          lanes[laneIdx].angleDeg += dirX * beatKick * 16;
           break;
         }
       }
@@ -1626,10 +2199,15 @@ export function evaluateModchartFrame(
     camZoomMult,
     screenAngleDeg,
     screenZoom,
+    screenScaleX,
+    screenScaleY,
+    screenShearX,
+    screenShearY,
     screenX,
     screenY,
     shakeX,
     shakeY,
     hasNotePathFx,
+    postFx,
   };
 }

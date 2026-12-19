@@ -96,6 +96,7 @@ export const StageEditor: React.FC<StageEditorProps> = ({
         if (ctx) {
           const W = canvas.width;
           const H = canvas.height;
+          ctx.setTransform(1, 0, 0, 1, 0, 0);
           ctx.clearRect(0, 0, W, H);
           ctx.save();
           ctx.translate(W / 2, H / 2);
@@ -155,7 +156,7 @@ export const StageEditor: React.FC<StageEditorProps> = ({
     };
     raf = requestAnimationFrame(loop);
     return () => cancelAnimationFrame(raf);
-  }, [beatActive, camX, camY, characters, dragMode, previewBfId, previewDadId, previewGfId, selectedLayer, stage]);
+  }, [beatActive, camX, camY, characters, dragMode, previewBfId, previewDadId, previewGfId, selectedLayer, settings, stage]);
 
   const toWorldCoords = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current;

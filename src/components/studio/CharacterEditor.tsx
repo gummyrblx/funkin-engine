@@ -1,8 +1,21 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { CharacterConfig, CharacterPose, EnginePrefs, PoseOffset, SparrowFrame } from '../../engine/types';
 import { CharacterEditorSettings } from '../../engine/studioSettings';
-import { drawCharacter, drawProceduralHealthIcon, getCachedImage, preloadImage } from '../../engine/renderer';
-import { matchCharacterAnimations, parseSparrowXml } from '../../engine/sparrow';
+import {
+  combineNormalDangerIconsToUrl,
+  drawCharacter,
+  drawHealthIcon,
+  extractDominantColorFromIcon,
+  getCachedImage,
+  IconSheetInfo,
+  inspectIconImage,
+  preloadImage,
+} from '../../engine/renderer';
+import {
+  matchCharacterAnimations,
+  matchIconSparrowAnimations,
+  parseSparrowXml,
+} from '../../engine/sparrow';
 import { audioEngine } from '../../engine/audio';
 import { loadSessionState, saveSessionState } from '../../engine/storage';
 import { EditorSettingsModal } from './EditorSettingsModal';
@@ -72,15 +85,25 @@ export const CharacterEditor: React.FC<CharacterEditorProps> = ({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const iconNormalRef = useRef<HTMLCanvasElement | null>(null);
   const iconDangerRef = useRef<HTMLCanvasElement | null>(null);
+  const iconWinningRef = useRef<HTMLCanvasElement | null>(null);
   const draggingRef = useRef<{ startX: number; startY: number; origOffX: number; origOffY: number } | null>(null);
   const sparrowInputRef = useRef<HTMLInputElement | null>(null);
   const iconInputRef = useRef<HTMLInputElement | null>(null);
   const pendingXmlRef = useRef<SparrowFrame[] | null>(null);
+  const [iconLoadedTick, setIconLoadedTick] = useState(0);
+  const [iconInfo, setIconInfo] = useState<IconSheetInfo | null>(null);
+  const [iconDragOver, setIconDragOver] = useState(false);
 
   useEffect(() => {
     if (activeChar.sparrowUrl) void preloadImage(activeChar.sparrowUrl);
     if (activeChar.imageUrl) void preloadImage(activeChar.imageUrl);
-    if (activeChar.iconUrl) void preloadImage(activeChar.iconUrl);
+    if (activeChar.iconUrl) {
+      void preloadImage(activeChar.iconUrl).then(() => {
+        setIconLoadedTick((t) => t + 1);
+      });
+    } else {
+      setIconInfo(null);
+    }
     if (linkedPreviewChar?.sparrowUrl) void preloadImage(linkedPreviewChar.sparrowUrl);
     if (linkedPreviewChar?.imageUrl) void preloadImage(linkedPreviewChar.imageUrl);
   }, [
@@ -91,32 +114,32 @@ export const CharacterEditor: React.FC<CharacterEditorProps> = ({
     linkedPreviewChar?.sparrowUrl,
   ]);
 
-  // Draw live Normal + Danger Health Icons
+  // Draw live Normal + Danger (+ Winning if present) Health Icons
   useEffect(() => {
-    const drawHalf = (canvas: HTMLCanvasElement | null, danger: boolean) => {
+    const img = activeChar.iconUrl ? getCachedImage(activeChar.iconUrl) : null;
+    const detected =
+      img && img.naturalWidth > 0 ? inspectIconImage(img, activeChar.iconSparrowAnims) : null;
+    setIconInfo(detected);
+
+    const drawHalf = (
+      canvas: HTMLCanvasElement | null,
+      state: 'normal' | 'danger' | 'winning'
+    ) => {
       if (!canvas) return;
       const ctx = canvas.getContext('2d');
       if (!ctx) return;
       const W = canvas.width;
       const H = canvas.height;
       ctx.clearRect(0, 0, W, H);
-      const customImg = activeChar.iconUrl ? getCachedImage(activeChar.iconUrl) : null;
-      if (customImg && customImg.naturalWidth > 0) {
-        const fw = customImg.naturalWidth >= customImg.naturalHeight * 1.5
-          ? customImg.naturalWidth / 2
-          : customImg.naturalWidth;
-        const sx = danger && fw < customImg.naturalWidth ? fw : 0;
-        ctx.drawImage(customImg, sx, 0, fw, customImg.naturalHeight, 4, 4, W - 8, H - 8);
-      } else {
-        ctx.save();
-        ctx.translate(W / 2, H / 2);
-        drawProceduralHealthIcon(ctx, activeChar, danger, 22);
-        ctx.restore();
-      }
+      ctx.save();
+      ctx.translate(W / 2, H / 2);
+      drawHealthIcon(ctx, activeChar, state, W - 8, 0);
+      ctx.restore();
     };
-    drawHalf(iconNormalRef.current, false);
-    drawHalf(iconDangerRef.current, true);
-  }, [activeChar]);
+    drawHalf(iconNormalRef.current, 'normal');
+    drawHalf(iconDangerRef.current, 'danger');
+    drawHalf(iconWinningRef.current, 'winning');
+  }, [activeChar, iconLoadedTick]);
 
   const availablePoses = React.useMemo(() => {
     const set = new Set<string>(POSES);
@@ -445,12 +468,101 @@ export const CharacterEditor: React.FC<CharacterEditorProps> = ({
     audioEngine.playUIConfirm();
   };
 
-  const handleUploadIcon = (file: File | undefined) => {
-    if (!file) return;
-    const url = URL.createObjectURL(file);
-    void preloadImage(url);
-    onSaveCharacter({ ...activeChar, iconUrl: url });
+  const handleUploadIconFiles = async (fileList: FileList | File[] | null | undefined) => {
+    if (!fileList || fileList.length === 0) return;
+    const files = Array.from(fileList);
+    const imgFiles = files.filter((f) => /\.(png|jpg|jpeg|webp)$/i.test(f.name));
+    const xmlFile = files.find((f) => f.name.toLowerCase().endsWith('.xml'));
+
+    let nextIconUrl = activeChar.iconUrl;
+    let nextSparrowAnims = activeChar.iconSparrowAnims;
+    let nextPixel = activeChar.iconPixel;
+
+    if (xmlFile) {
+      const xmlText = await xmlFile.text().catch(() => '');
+      const parsedFrames = xmlText ? parseSparrowXml(xmlText) : [];
+      const matchedSparrow = matchIconSparrowAnimations(parsedFrames);
+      if (matchedSparrow) {
+        nextSparrowAnims = matchedSparrow;
+      }
+    }
+
+    if (imgFiles.length >= 2 && !xmlFile) {
+      // Sort multiple icon PNGs smartly: Normal -> Danger -> Winning
+      const scoreRole = (name: string, idx: number): number => {
+        const n = name.toLowerCase();
+        if (/(losing|lose|danger|hurt|panic|dead|scared|_1\b|-1\b)/.test(n)) return 10 + idx;
+        if (/(winning|win|happy|smug|_2\b|-2\b)/.test(n)) return 20 + idx;
+        if (/(normal|idle|neutral|_0\b|-0\b)/.test(n)) return idx;
+        return 1 + idx;
+      };
+      const sortedImgs = imgFiles
+        .map((file, idx) => ({ file, score: scoreRole(file.name, idx) }))
+        .sort((a, b) => a.score - b.score)
+        .map((item) => item.file);
+
+      const combined = await combineNormalDangerIconsToUrl(
+        sortedImgs[0],
+        sortedImgs[1],
+        sortedImgs[2]
+      );
+      if (combined) {
+        nextIconUrl = combined.url;
+        nextSparrowAnims = undefined;
+        nextPixel = combined.isPixel || /pixel/i.test(sortedImgs[0].name);
+      }
+    } else if (imgFiles.length === 1) {
+      const file = imgFiles[0];
+      nextIconUrl = URL.createObjectURL(file);
+      if (!xmlFile) {
+        nextSparrowAnims = undefined;
+      }
+      if (/pixel/i.test(file.name)) {
+        nextPixel = true;
+      } else {
+        nextPixel = undefined;
+      }
+    }
+
+    if (!nextIconUrl) return;
+    await preloadImage(nextIconUrl);
+    const loadedImg = getCachedImage(nextIconUrl);
+    if (loadedImg && !nextPixel) {
+      const info = inspectIconImage(loadedImg, nextSparrowAnims);
+      if (info.isPixelLikely) nextPixel = true;
+    }
+
+    let nextColor = activeChar.healthIconColor;
+    const isDefaultColor =
+      !nextColor ||
+      nextColor.toUpperCase() === '#38BDF8' ||
+      nextColor.toUpperCase() === '#EC4899';
+    if (isDefaultColor || activeChar.style === 'custom') {
+      const sampled = await extractDominantColorFromIcon(nextIconUrl, nextSparrowAnims);
+      if (sampled) nextColor = sampled;
+    }
+
+    onSaveCharacter({
+      ...activeChar,
+      iconUrl: nextIconUrl,
+      iconSparrowAnims: nextSparrowAnims,
+      iconPixel: nextPixel,
+      healthIconColor: nextColor,
+    });
+    setIconLoadedTick((t) => t + 1);
     audioEngine.playUIConfirm();
+  };
+
+  const handleMatchHealthColorFromIcon = async () => {
+    if (!activeChar.iconUrl) return;
+    const sampled = await extractDominantColorFromIcon(
+      activeChar.iconUrl,
+      activeChar.iconSparrowAnims
+    );
+    if (sampled) {
+      onSaveCharacter({ ...activeChar, healthIconColor: sampled });
+      audioEngine.playUIConfirm();
+    }
   };
 
   const handleAddExtraAnim = () => {
@@ -693,10 +805,44 @@ export const CharacterEditor: React.FC<CharacterEditorProps> = ({
         </div>
 
         {/* Live Health Icon Preview + Sprite Sheet & Icon Uploaders */}
-        <div className="p-3.5 rounded-xl bg-white/5 border border-white/10 space-y-3">
-          <div className="flex items-center justify-between">
-            <div className="text-xs font-bold uppercase tracking-wider text-slate-400">
-              Health Icon &amp; Sprite Sheet
+        <div
+          onDragOver={(e) => {
+            e.preventDefault();
+            setIconDragOver(true);
+          }}
+          onDragLeave={() => setIconDragOver(false)}
+          onDrop={(e) => {
+            e.preventDefault();
+            setIconDragOver(false);
+            const dropped = e.dataTransfer.files;
+            if (dropped && dropped.length > 0) {
+              void handleUploadIconFiles(dropped);
+            }
+          }}
+          className={`p-3.5 rounded-xl border space-y-3 transition-colors ${
+            iconDragOver
+              ? 'bg-pink-500/15 border-pink-400/70'
+              : 'bg-white/5 border-white/10'
+          }`}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <div className="text-xs font-bold uppercase tracking-wider text-slate-300">
+                Health Icon &amp; Sprite Sheet
+              </div>
+              <div className="text-[10px] text-slate-400 mt-0.5">
+                {activeChar.iconUrl && iconInfo
+                  ? `${
+                      iconInfo.layout === 'sparrow'
+                        ? 'Sparrow XML'
+                        : iconInfo.layout === 'horizontal'
+                        ? `${iconInfo.cols}-Frame Strip`
+                        : iconInfo.layout === 'vertical'
+                        ? `${iconInfo.rows}-Frame Vertical`
+                        : '1-Frame Icon'
+                    }${activeChar.iconPixel || iconInfo.isPixelLikely ? ' · Pixel' : ''}`
+                  : 'Drop PNG, PNG+XML, or 2–3 PNGs'}
+              </div>
             </div>
             <div className="flex items-center gap-2">
               <div className="flex flex-col items-center">
@@ -707,6 +853,12 @@ export const CharacterEditor: React.FC<CharacterEditorProps> = ({
                 <canvas ref={iconDangerRef} width={54} height={54} className="w-11 h-11 rounded-lg bg-slate-900 border border-rose-500/40" />
                 <span className="text-[9px] text-rose-300 font-bold mt-0.5">DANGER</span>
               </div>
+              {iconInfo?.hasWinning && (
+                <div className="flex flex-col items-center">
+                  <canvas ref={iconWinningRef} width={54} height={54} className="w-11 h-11 rounded-lg bg-slate-900 border border-emerald-400/40" />
+                  <span className="text-[9px] text-emerald-300 font-bold mt-0.5">WIN</span>
+                </div>
+              )}
             </div>
           </div>
           <div className="grid grid-cols-2 gap-2">
@@ -720,25 +872,72 @@ export const CharacterEditor: React.FC<CharacterEditorProps> = ({
             <button
               type="button"
               onClick={() => iconInputRef.current?.click()}
+              title="Select 1 strip PNG (1/2/3 frames), 2–3 separate PNGs to stitch, or icon PNG + XML"
               className="py-2 px-2.5 rounded-lg bg-pink-500/20 hover:bg-pink-500/30 border border-pink-400/30 text-pink-200 text-xs font-bold whitespace-nowrap"
             >
-              Upload HP Icon
+              Import HP Icon(s)
             </button>
           </div>
+          {activeChar.iconUrl && (
+            <div className="flex items-center justify-between gap-1.5 pt-0.5">
+              <button
+                type="button"
+                onClick={() => void handleMatchHealthColorFromIcon()}
+                className="flex-1 py-1.5 px-2 rounded-lg bg-white/10 hover:bg-white/15 border border-white/10 text-[11px] font-bold text-slate-200 whitespace-nowrap"
+              >
+                Auto HP Color
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  onSaveCharacter({ ...activeChar, iconPixel: !activeChar.iconPixel })
+                }
+                className={`py-1.5 px-2.5 rounded-lg border text-[11px] font-bold whitespace-nowrap ${
+                  activeChar.iconPixel
+                    ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-200'
+                    : 'bg-white/5 border-white/10 text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                Pixel: {activeChar.iconPixel ? 'ON' : 'OFF'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onSaveCharacter({
+                    ...activeChar,
+                    iconUrl: undefined,
+                    iconSparrowAnims: undefined,
+                    iconPixel: undefined,
+                  });
+                  setIconLoadedTick((t) => t + 1);
+                }}
+                className="py-1.5 px-2.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-[11px] font-bold text-rose-200 whitespace-nowrap"
+              >
+                Clear
+              </button>
+            </div>
+          )}
           <input
             ref={sparrowInputRef}
             type="file"
             multiple
             accept=".png,.jpg,.jpeg,.webp,.xml,.json"
             className="hidden"
-            onChange={(e) => handleUploadSpriteFiles(e.target.files)}
+            onChange={(e) => {
+              handleUploadSpriteFiles(e.target.files);
+              e.target.value = '';
+            }}
           />
           <input
             ref={iconInputRef}
             type="file"
-            accept=".png,.jpg,.jpeg,.webp"
+            multiple
+            accept=".png,.jpg,.jpeg,.webp,.xml"
             className="hidden"
-            onChange={(e) => handleUploadIcon(e.target.files?.[0])}
+            onChange={(e) => {
+              void handleUploadIconFiles(e.target.files);
+              e.target.value = '';
+            }}
           />
         </div>
 

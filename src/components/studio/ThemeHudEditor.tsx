@@ -1,11 +1,32 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { GameCustomConfig, InputPreset, Judgement, NoteSkin } from '../../engine/types';
+import {
+  CustomHealthBarConfig,
+  GameCustomConfig,
+  HealthBarRenderMode,
+  InputPreset,
+  Judgement,
+  NoteSkin,
+} from '../../engine/types';
 import { INPUT_PRESET_WINDOWS } from '../../engine/storage';
-import { drawArrowShape, LANE_DIRECTIONS } from '../../engine/renderer';
+import {
+  drawArrowShape,
+  drawCustomHealthBar,
+  LANE_DIRECTIONS,
+  preloadImage,
+} from '../../engine/renderer';
 import { audioEngine } from '../../engine/audio';
 
 import { ThemeHudEditorSettings } from '../../engine/studioSettings';
 import { EditorSettingsModal } from './EditorSettingsModal';
+
+function fileToDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(file);
+  });
+}
 
 interface ThemeHudEditorProps {
   gameConfig: GameCustomConfig;
@@ -90,6 +111,23 @@ export const ThemeHudEditor: React.FC<ThemeHudEditorProps> = ({
   const [previewSkin, setPreviewSkin] = useState<NoteSkin>(settings.previewSkin);
   const [animateHud, setAnimateHud] = useState(settings.animateHud);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [hbDragOver, setHbDragOver] = useState(false);
+  const [hbReloadTick, setHbReloadTick] = useState(0);
+  const hbInputRef = useRef<HTMLInputElement | null>(null);
+  const hbOverlayInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (gameConfig.customHealthBar?.imageUrl) {
+      void preloadImage(gameConfig.customHealthBar.imageUrl).then(() =>
+        setHbReloadTick((t) => t + 1)
+      );
+    }
+    if (gameConfig.customHealthBar?.overlayUrl) {
+      void preloadImage(gameConfig.customHealthBar.overlayUrl).then(() =>
+        setHbReloadTick((t) => t + 1)
+      );
+    }
+  }, [gameConfig.customHealthBar?.imageUrl, gameConfig.customHealthBar?.overlayUrl]);
 
   const updateLaneColor = (idx: number, hex: string) => {
     const next = [...gameConfig.laneColors] as [string, string, string, string];
@@ -203,15 +241,19 @@ export const ThemeHudEditor: React.FC<ThemeHudEditorProps> = ({
         ctx.fillRect(W / 2 + tickX, 155, 4, 8);
       }
 
-      // Health Bar preview with beat-bouncing HP indicator
+      // Health Bar preview with beat-bouncing HP indicator & imported custom health bar
       if (gameConfig.showHealthBar) {
-        const hpSplit = animateHud ? 140 + Math.sin((now - start) * 0.002) * 30 : 140;
-        ctx.fillStyle = '#000';
-        ctx.fillRect(W / 2 - 180, 182, 360, 16);
-        ctx.fillStyle = '#EF4444';
-        ctx.fillRect(W / 2 - 177, 185, hpSplit, 10);
-        ctx.fillStyle = '#22C55E';
-        ctx.fillRect(W / 2 - 177 + hpSplit, 185, 354 - hpSplit, 10);
+        const bfPercent = animateHud ? 0.52 + Math.sin((now - start) * 0.002) * 0.22 : 0.6;
+        drawCustomHealthBar(ctx, {
+          centerX: W / 2,
+          barY: 183,
+          bfPercent,
+          dadColor: '#AF66CE',
+          bfColor: '#31B0D1',
+          customBar: gameConfig.customHealthBar,
+          fallbackWidth: 354,
+          fallbackHeight: 14,
+        });
       }
 
       // Score strip preview
@@ -227,7 +269,57 @@ export const ThemeHudEditor: React.FC<ThemeHudEditorProps> = ({
 
     raf = requestAnimationFrame(draw);
     return () => cancelAnimationFrame(raf);
-  }, [animateHud, gameConfig, previewJudgement, previewSkin, settings.previewBg, settings.showPixelGrid]);
+  }, [animateHud, gameConfig, hbReloadTick, previewJudgement, previewSkin, settings.previewBg, settings.showPixelGrid]);
+
+  const handleImportHealthBarFiles = async (fileList: FileList | File[] | null | undefined) => {
+    if (!fileList || fileList.length === 0) return;
+    const imgs = Array.from(fileList).filter((f) => /\.(png|jpg|jpeg|webp)$/i.test(f.name));
+    if (imgs.length === 0) return;
+
+    const sorted = [...imgs].sort((a, b) => {
+      const aOv = /overlay|frame/i.test(a.name) ? 1 : 0;
+      const bOv = /overlay|frame/i.test(b.name) ? 1 : 0;
+      return aOv - bOv;
+    });
+
+    const mainFile = sorted[0];
+    const overlayFile = sorted[1];
+    const mainDataUrl = await fileToDataUrl(mainFile);
+    const overlayDataUrl = overlayFile ? await fileToDataUrl(overlayFile) : undefined;
+    if (!mainDataUrl) return;
+
+    const prev = gameConfig.customHealthBar;
+    const nextBar: CustomHealthBarConfig = {
+      id: `global_hb_${Date.now()}`,
+      name: mainFile.name.replace(/\.[^.]+$/, ''),
+      imageUrl: mainDataUrl,
+      overlayUrl: overlayDataUrl,
+      mode: prev?.mode || 'auto',
+      scale: prev?.scale ?? 1,
+      offsetY: prev?.offsetY ?? 0,
+      pixelArt: /pixel/i.test(mainFile.name) ? true : prev?.pixelArt,
+    };
+    onUpdateGameConfig({ customHealthBar: nextBar });
+    await preloadImage(mainDataUrl);
+    if (overlayDataUrl) await preloadImage(overlayDataUrl);
+    setHbReloadTick((t) => t + 1);
+    audioEngine.playUIConfirm();
+  };
+
+  const handleImportHealthBarOverlay = async (file: File | undefined) => {
+    if (!file || !gameConfig.customHealthBar) return;
+    const overlayUrl = await fileToDataUrl(file);
+    if (!overlayUrl) return;
+    onUpdateGameConfig({
+      customHealthBar: {
+        ...gameConfig.customHealthBar,
+        overlayUrl,
+      },
+    });
+    await preloadImage(overlayUrl);
+    setHbReloadTick((t) => t + 1);
+    audioEngine.playUIConfirm();
+  };
 
   const handleExportTheme = () => {
     const blob = new Blob([JSON.stringify(gameConfig, null, 2)], { type: 'application/json' });
@@ -608,6 +700,181 @@ export const ThemeHudEditor: React.FC<ThemeHudEditorProps> = ({
                 </button>
               );
             })}
+
+            {/* Global Custom Health Bar Importer */}
+            <div
+              onDragOver={(e) => {
+                e.preventDefault();
+                setHbDragOver(true);
+              }}
+              onDragLeave={() => setHbDragOver(false)}
+              onDrop={(e) => {
+                e.preventDefault();
+                setHbDragOver(false);
+                if (e.dataTransfer.files?.length) {
+                  void handleImportHealthBarFiles(e.dataTransfer.files);
+                }
+              }}
+              className={`mt-2 p-3.5 rounded-xl border space-y-2.5 transition-colors ${
+                hbDragOver
+                  ? 'bg-pink-500/15 border-pink-400/70'
+                  : 'bg-black/40 border-white/10'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <div className="font-bold text-white">Custom Health Bar Graphic</div>
+                  <div className="text-[11px] text-slate-400">
+                    {gameConfig.customHealthBar
+                      ? `Loaded: ${gameConfig.customHealthBar.name}${
+                          gameConfig.customHealthBar.overlayUrl ? ' (+ Overlay)' : ''
+                        }`
+                      : 'Drop healthBar.png (or Bar + Overlay PNGs)'}
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => hbInputRef.current?.click()}
+                    className="px-3 py-1.5 rounded-lg bg-pink-500/20 hover:bg-pink-500/30 border border-pink-400/35 text-pink-200 font-bold whitespace-nowrap"
+                  >
+                    Import Bar
+                  </button>
+                  {gameConfig.customHealthBar && (
+                    <button
+                      type="button"
+                      onClick={() => onUpdateGameConfig({ customHealthBar: null })}
+                      className="px-2.5 py-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 text-rose-200 font-bold whitespace-nowrap"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {gameConfig.customHealthBar && (
+                <div className="space-y-2 pt-1 border-t border-white/10">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {(['auto', 'overlay', 'tinted', 'underlay'] as HealthBarRenderMode[]).map((m) => (
+                      <button
+                        key={m}
+                        type="button"
+                        onClick={() =>
+                          onUpdateGameConfig({
+                            customHealthBar: { ...gameConfig.customHealthBar!, mode: m },
+                          })
+                        }
+                        className={`px-2 py-1 rounded border text-[10px] font-bold uppercase ${
+                          (gameConfig.customHealthBar?.mode || 'auto') === m
+                            ? 'bg-cyan-500/25 border-cyan-400/60 text-cyan-200'
+                            : 'bg-white/5 border-white/10 text-slate-400'
+                        }`}
+                      >
+                        {m}
+                      </button>
+                    ))}
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onUpdateGameConfig({
+                          customHealthBar: {
+                            ...gameConfig.customHealthBar!,
+                            pixelArt: !gameConfig.customHealthBar?.pixelArt,
+                          },
+                        })
+                      }
+                      className={`px-2 py-1 rounded border text-[10px] font-bold uppercase ${
+                        gameConfig.customHealthBar.pixelArt
+                          ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-200'
+                          : 'bg-white/5 border-white/10 text-slate-400'
+                      }`}
+                    >
+                      Pixel: {gameConfig.customHealthBar.pixelArt ? 'ON' : 'OFF'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => hbOverlayInputRef.current?.click()}
+                      className="px-2 py-1 rounded border border-white/15 bg-white/5 hover:bg-white/10 text-[10px] font-bold text-slate-200"
+                    >
+                      + Overlay
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-3">
+                    <label className="space-y-0.5">
+                      <span className="flex justify-between text-[11px] text-slate-400">
+                        <span>Bar Scale</span>
+                        <span className="font-mono-tabular text-cyan-300">
+                          {(gameConfig.customHealthBar.scale ?? 1).toFixed(2)}x
+                        </span>
+                      </span>
+                      <input
+                        type="range"
+                        min={0.6}
+                        max={1.6}
+                        step={0.05}
+                        value={gameConfig.customHealthBar.scale ?? 1}
+                        onChange={(e) =>
+                          onUpdateGameConfig({
+                            customHealthBar: {
+                              ...gameConfig.customHealthBar!,
+                              scale: Number(e.target.value),
+                            },
+                          })
+                        }
+                        className="w-full accent-cyan-400"
+                      />
+                    </label>
+                    <label className="space-y-0.5">
+                      <span className="flex justify-between text-[11px] text-slate-400">
+                        <span>Y Offset</span>
+                        <span className="font-mono-tabular text-pink-300">
+                          {gameConfig.customHealthBar.offsetY ?? 0}px
+                        </span>
+                      </span>
+                      <input
+                        type="range"
+                        min={-24}
+                        max={24}
+                        step={1}
+                        value={gameConfig.customHealthBar.offsetY ?? 0}
+                        onChange={(e) =>
+                          onUpdateGameConfig({
+                            customHealthBar: {
+                              ...gameConfig.customHealthBar!,
+                              offsetY: Number(e.target.value),
+                            },
+                          })
+                        }
+                        className="w-full accent-pink-400"
+                      />
+                    </label>
+                  </div>
+                </div>
+              )}
+
+              <input
+                ref={hbInputRef}
+                type="file"
+                multiple
+                accept=".png,.jpg,.jpeg,.webp"
+                className="hidden"
+                onChange={(e) => {
+                  void handleImportHealthBarFiles(e.target.files);
+                  e.target.value = '';
+                }}
+              />
+              <input
+                ref={hbOverlayInputRef}
+                type="file"
+                accept=".png,.jpg,.jpeg,.webp"
+                className="hidden"
+                onChange={(e) => {
+                  void handleImportHealthBarOverlay(e.target.files?.[0]);
+                  e.target.value = '';
+                }}
+              />
+            </div>
           </section>
         </div>
       </div>

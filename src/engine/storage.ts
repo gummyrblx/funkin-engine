@@ -38,6 +38,8 @@ export interface EngineSessionState {
   freeplayDiff?: Difficulty;
   lastScreen?: string;
   seenUpdateVersion?: string;
+  startupTutorialDone?: boolean;
+  mobileHitboxPromptDone?: boolean;
 }
 
 export function loadSessionState(): EngineSessionState {
@@ -91,6 +93,7 @@ export const DEFAULT_GAME_CONFIG: GameCustomConfig = {
   showScoreText: true,
   showComboPopup: true,
   globalScrollSpeedMult: 1.0,
+  customHealthBar: null,
 };
 
 export function loadGameConfig(): GameCustomConfig {
@@ -154,6 +157,9 @@ export const DEFAULT_PREFS: EnginePrefs = {
     right: ['ArrowRight', 'KeyD'],
   },
   multikeyControls: { ...DEFAULT_MULTIKEY_BINDS },
+  mobileHitboxes: 'auto',
+  mobileHitboxStyle: 'psych',
+  hitboxAlpha: 0.55,
   opponentOverrideId: '',
   companionCharId: '',
   companionTrigger: 'sing',
@@ -373,15 +379,32 @@ export function saveCustomNoteTypes(noteTypes: CustomNoteTypeConfig[]): void {
   } catch {}
 }
 
-export async function loadCustomFontFromBlob(blob: Blob, nameHint: string): Promise<string> {
-  const buffer = await blob.arrayBuffer();
+export function getCustomFontFamilyName(nameHint: string): string {
   const safeBase = (nameHint || 'font').replace(/[^a-zA-Z0-9]/g, '_');
-  const fontName = safeBase.startsWith('CustomFNF_') ? safeBase : `CustomFNF_${safeBase}`;
-  const fontFace = new FontFace(fontName, buffer);
+  return safeBase.startsWith('CustomFNF_') ? safeBase : `CustomFNF_${safeBase}`;
+}
+
+export async function loadCustomFontFromBuffer(buffer: ArrayBuffer, nameHint: string): Promise<string> {
+  const fontName = getCustomFontFamilyName(nameHint);
+  // Clone so FontFace never detaches/neuters the caller's persisted buffer
+  const fontFace = new FontFace(fontName, buffer.slice(0));
   const loaded = await fontFace.load();
+  // Remove previous FontFace entries with the exact same family so updates always take effect
+  try {
+    const existing: FontFace[] = [];
+    document.fonts.forEach((f) => {
+      if (f.family.replace(/^["']|["']$/g, '') === fontName) existing.push(f);
+    });
+    existing.forEach((f) => document.fonts.delete(f));
+  } catch {}
   document.fonts.add(loaded);
   document.documentElement.style.setProperty('--fnf-font-display', `'${fontName}', 'Bricolage Grotesque', sans-serif`);
   return fontName;
+}
+
+export async function loadCustomFontFromBlob(blob: Blob, nameHint: string): Promise<string> {
+  const buffer = await blob.arrayBuffer();
+  return loadCustomFontFromBuffer(buffer, nameHint);
 }
 
 export async function loadCustomFontFromFile(file: File): Promise<string> {
